@@ -25,10 +25,6 @@ impl Version {
     }
 
     /// `v0.123` 형식의 문자열을 읽습니다. 형식이 다르면 `None`을 돌려줍니다.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "5단계 업데이트 검사에서 사용합니다")
-    )]
     pub fn parse(text: &str) -> Option<Self> {
         let (major, commits) = text.strip_prefix('v')?.split_once('.')?;
         Some(Self {
@@ -39,10 +35,6 @@ impl Version {
 }
 
 /// 숫자로만 이루어진 문자열을 읽습니다. `+1` 같은 부호 표기는 받지 않습니다.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "5단계 업데이트 검사에서 사용합니다")
-)]
 fn parse_number(text: &str) -> Option<u32> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;

@@ -5,12 +5,13 @@ use std::error::Error;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, MB_ICONERROR, SM_CXSMICON};
 
 use crate::icon;
 use crate::overlay::window;
 use crate::settings::Settings;
 use crate::settings_window;
+use crate::updater::{self, Update};
 
 const TOOLTIP: &str = "INFX HW Monitor";
 
@@ -20,13 +21,21 @@ thread_local! {
 
 struct Tray {
     // 버려지면 트레이에서 아이콘이 사라지므로 프로그램이 끝날 때까지 가지고 있습니다.
-    _icon: TrayIcon,
+    icon: TrayIcon,
     visible: CheckMenuItem,
     locked: CheckMenuItem,
     click_through: CheckMenuItem,
     settings: MenuItem,
     quit: MenuItem,
+    menu: Menu,
+    /// 새 버전이 있을 때만 메뉴에 넣는 항목입니다.
+    update_item: MenuItem,
+    /// 설치할 수 있는 새 버전입니다.
+    update: Option<Update>,
 }
+
+/// 메뉴에서 업데이트 항목이 들어갈 자리입니다. 설정 바로 아래입니다.
+const UPDATE_ITEM_POSITION: usize = 5;
 
 /// 메뉴에서 고른 동작입니다.
 enum Action {
@@ -34,6 +43,7 @@ enum Action {
     ToggleLocked,
     ToggleClickThrough,
     OpenSettings,
+    Update,
     Quit,
 }
 
@@ -64,7 +74,7 @@ pub fn create(settings: &Settings) -> Result<(), Box<dyn Error>> {
     ])?;
 
     let icon = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
         // 메뉴는 우클릭으로만 엽니다. 좌클릭은 오버레이 표시/숨김에 씁니다.
         .with_menu_on_left_click(false)
         .with_icon(tray_image(false)?)
@@ -74,12 +84,15 @@ pub fn create(settings: &Settings) -> Result<(), Box<dyn Error>> {
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(on_menu)));
     TrayIconEvent::set_event_handler(Some(on_tray));
     TRAY.set(Some(Tray {
-        _icon: icon,
+        icon,
         visible,
         locked,
         click_through,
         settings: settings_item,
         quit,
+        menu,
+        update_item: MenuItem::new("업데이트", true, None),
+        update: None,
     }));
     Ok(())
 }
@@ -95,6 +108,51 @@ pub fn sync(settings: &Settings) {
     });
 }
 
+/// 새 버전 확인 결과를 트레이에 반영합니다.
+/// 새 버전이 있으면 아이콘에 표시를 붙이고 메뉴에 `업데이트 (v0.130)` 항목을 넣습니다.
+pub fn set_update(update: Option<Update>) -> Result<(), Box<dyn Error>> {
+    TRAY.with_borrow_mut(|tray| {
+        let Some(tray) = tray else {
+            return Ok(());
+        };
+        if tray.update == update {
+            return Ok(());
+        }
+        match (&tray.update, &update) {
+            (None, Some(_)) => tray.menu.insert(&tray.update_item, UPDATE_ITEM_POSITION)?,
+            (Some(_), None) => tray.menu.remove(&tray.update_item)?,
+            _ => {}
+        }
+        if let Some(update) = &update {
+            tray.update_item
+                .set_text(format!("업데이트 ({})", update.version));
+        }
+        tray.icon.set_icon(Some(tray_image(update.is_some())?))?;
+        tray.update = update;
+        Ok(())
+    })
+}
+
+/// 새 버전 인스톨러를 실행합니다. 인스톨러가 이 프로그램을 끝내고 파일을 바꾼 뒤 다시 실행합니다.
+fn start_update() {
+    let Some(path) = TRAY.with_borrow(|tray| Some(tray.as_ref()?.update.as_ref()?.path.clone()))
+    else {
+        return;
+    };
+    match updater::launch(&path) {
+        // 인스톨러가 두 번 실행되지 않도록 항목을 누를 수 없게 합니다.
+        Ok(()) => TRAY.with_borrow(|tray| {
+            if let Some(tray) = tray {
+                tray.update_item.set_enabled(false);
+            }
+        }),
+        Err(e) => window::notify(
+            &format!("업데이트를 시작하지 못했습니다.\n{}\n{e}", path.display()),
+            MB_ICONERROR,
+        ),
+    }
+}
+
 fn on_menu(event: MenuEvent) {
     let action = TRAY.with_borrow(|tray| {
         let tray = tray.as_ref()?;
@@ -107,6 +165,8 @@ fn on_menu(event: MenuEvent) {
             Action::ToggleClickThrough
         } else if id == tray.settings.id() {
             Action::OpenSettings
+        } else if id == tray.update_item.id() {
+            Action::Update
         } else if id == tray.quit.id() {
             Action::Quit
         } else {
@@ -119,6 +179,7 @@ fn on_menu(event: MenuEvent) {
         Some(Action::ToggleLocked) => toggle(|s| s.locked = !s.locked),
         Some(Action::ToggleClickThrough) => toggle(|s| s.click_through = !s.click_through),
         Some(Action::OpenSettings) => settings_window::open(),
+        Some(Action::Update) => start_update(),
         Some(Action::Quit) => window::quit(),
         None => {}
     }

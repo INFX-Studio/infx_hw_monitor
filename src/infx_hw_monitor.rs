@@ -10,6 +10,7 @@ mod settings;
 mod settings_window;
 mod threshold;
 mod tray;
+mod updater;
 mod version;
 
 use std::error::Error;

@@ -2,7 +2,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -42,6 +43,8 @@ use crate::collector::{Collector, GpuMode};
 use crate::settings::{self, FONT_SIZE_MAX, FONT_SIZE_MIN, Settings};
 use crate::threshold::Level;
 use crate::tray;
+use crate::updater::{self, Update};
+use crate::version::Version;
 
 const APP_NAME: &str = "INFX HW Monitor";
 
@@ -49,6 +52,8 @@ const APP_NAME: &str = "INFX HW Monitor";
 const TIMER_SAMPLE: usize = 1;
 /// 다른 창이 앞으로 나온 직후 topmost를 한 번 더 적용하는 타이머입니다.
 const TIMER_TOPMOST: usize = 2;
+/// 새 버전을 확인하는 타이머입니다.
+const TIMER_UPDATE: usize = 3;
 
 const SAMPLE_INTERVAL_MS: u32 = 1000;
 /// 시작 직후 첫 수집까지의 간격입니다. 사용률 계산에는 두 번의 수집이 필요합니다.
@@ -61,6 +66,8 @@ thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
     /// WinEvent 콜백에서 쓰는 오버레이 창 핸들입니다.
     static OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
+    /// 새 버전 확인 결과를 주고받는 통로입니다. 확인은 다른 스레드에서 하고 결과만 이 스레드에서 받습니다.
+    static UPDATE_CHANNEL: (Sender<Option<Update>>, Receiver<Option<Update>>) = channel();
 }
 
 /// 마우스 드래그 상태입니다.
@@ -183,7 +190,48 @@ pub fn create(settings: Settings, settings_path: PathBuf) -> Result<(), Box<dyn 
 
     OVERLAY_HWND.set(hwnd.0 as isize);
     OVERLAY.set(Some(overlay));
+
+    // 시작할 때 한 번, 그 뒤로는 주기적으로 새 버전을 확인합니다.
+    // SAFETY: hwnd는 방금 만든 유효한 창입니다.
+    unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, updater::CHECK_INTERVAL_MS, None) };
+    check_update();
     Ok(())
+}
+
+/// 새 버전이 있는지 확인합니다.
+/// 네트워크 드라이브가 늦게 응답해도 화면이 멈추지 않도록 다른 스레드에서 폴더를 읽고,
+/// 결과는 `WM_UPDATE_CHECKED` 메시지로 알립니다.
+fn check_update() {
+    let hwnd = OVERLAY_HWND.get();
+    let sender = UPDATE_CHANNEL.with(|(sender, _)| sender.clone());
+    std::thread::spawn(move || {
+        let update = updater::check(Path::new(updater::INSTALLER_DIR), Version::current());
+        if sender.send(update).is_ok() {
+            // SAFETY: 창이 이미 없어졌으면 실패할 뿐이고, 프로그램이 끝나는 중이므로 결과는 버립니다.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    WM_UPDATE_CHECKED,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    });
+}
+
+/// 새 버전 확인 결과를 트레이와 오버레이에 반영합니다.
+fn on_update_checked() {
+    // 여러 번 확인한 결과가 쌓였으면 가장 마지막 결과를 씁니다.
+    let Some(update) = UPDATE_CHANNEL.with(|(_, receiver)| receiver.try_iter().last()) else {
+        return;
+    };
+    let available = update.is_some();
+    if let Err(e) = tray::set_update(update) {
+        fail(e.as_ref());
+        return;
+    }
+    with(|overlay| overlay.set_update_available(available));
 }
 
 /// 오버레이 상태에 접근합니다. 오버레이가 없거나 이미 사용 중이면 `None`을 돌려줍니다.
@@ -212,7 +260,6 @@ impl Overlay {
     }
 
     /// 새 버전이 있다는 표시를 켜거나 끕니다.
-    #[allow(dead_code, reason = "5단계 업데이트에서 사용합니다")]
     pub fn set_update_available(&mut self, available: bool) {
         if self.update_available != available {
             self.update_available = available;
@@ -479,6 +526,9 @@ const CLASS_NAME: PCWSTR = w!("InfxHwMonitorOverlay");
 /// 다른 프로세스(`--quit`)가 보내는 종료 요청 메시지입니다.
 const WM_QUIT_REQUEST: u32 = WM_APP + 1;
 
+/// 새 버전 확인이 끝났음을 알리는 메시지입니다.
+const WM_UPDATE_CHECKED: u32 = WM_APP + 2;
+
 /// 종료 요청 뒤 프로그램이 끝나기를 기다리는 시간(밀리초)입니다.
 const QUIT_WAIT_MS: u32 = 15_000;
 
@@ -571,9 +621,20 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_QUIT_REQUEST {
-        quit();
-        return LRESULT(0);
+    match message {
+        WM_QUIT_REQUEST => {
+            quit();
+            return LRESULT(0);
+        }
+        WM_UPDATE_CHECKED => {
+            on_update_checked();
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == TIMER_UPDATE => {
+            check_update();
+            return LRESULT(0);
+        }
+        _ => {}
     }
     let handled = with(|overlay| -> Option<LRESULT> {
         let result = match message {
