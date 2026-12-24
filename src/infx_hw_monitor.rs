@@ -18,7 +18,9 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MB_ICONERROR, MB_ICONWARNING, MSG, TranslateMessage,
@@ -43,10 +45,16 @@ fn main() {
     }
 
     if has("--version") || has("--dump") {
-        // 콘솔에서 실행했으면 그 콘솔에 출력합니다. 출력을 파일이나 파이프로 돌린 경우에는
-        // 붙을 콘솔이 없어도 그대로 출력됩니다.
+        // 출력을 파일이나 파이프로 돌린 경우에는 그대로 출력합니다. 이때 콘솔에 붙으면 출력이
+        // 콘솔로 바뀌어 배치 파일 등에서 읽지 못하므로, 돌린 곳이 없을 때만 부모 콘솔에 붙습니다.
         // SAFETY: 별도 전제 조건이 없습니다.
-        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        unsafe {
+            let redirected =
+                GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|handle| !handle.0.is_null());
+            if !redirected {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
 
         if has("--version") {
             println!("{}", Version::current());
