@@ -1,0 +1,17 @@
+[package]
+name = "infx_hw_monitor"
+# 실제 버전은 build.rs가 커밋 수로 만들어 실행 파일에 넣습니다. 이 값은 고정입니다.
+version = "0.0.0"
+edition = "2024"
+description = "CPU, 메모리, GPU 사용량을 오버레이로 보여 주는 Windows 전용 모니터"
+publish = false
+
+[[bin]]
+name = "infx_hw_monitor"
+path = "src/infx_hw_monitor.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

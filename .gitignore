@@ -1,0 +1,4 @@
+/target
+/installer/output
+*.pdb
+.claude/settings.local.json
