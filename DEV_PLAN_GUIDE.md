@@ -3,7 +3,7 @@
 이 문서는 INFX HW Monitor의 요구사항, 확정된 설계, 단계별 개발계획을 정리합니다.
 
 - 작성일: 2026-12-24
-- 상태: 계획 확정, 구현 착수 전
+- 상태: 구현 진행 중
 
 ---
 
@@ -48,6 +48,8 @@ INFX HW Monitor는 CPU, 메모리, GPU 사용량을 화면 위 오버레이로 �
 1. 시작할 때 GPU 종류를 자동으로 확인하고 그에 맞는 방식으로 값을 수집합니다.
 2. NVIDIA GPU는 NVML을 사용합니다. NVML을 불러올 수 없으면 Windows PDH GPU 카운터를 사용합니다.
 3. GPU가 여러 개인 장비에서도 동작해야 합니다.
+4. NVML을 쓰는 장비에서는 NVIDIA GPU만 표시합니다. PDH를 쓰는 장비에서는 소프트웨어 렌더러를 뺀 모든 GPU를 표시합니다.
+5. 드라이버가 GPU 사용률을 주지 않으면(예: 절전 중인 노트북 외장 GPU) 그 값만 `--`로 표시하고 다음 주기에 다시 읽습니다.
 
 ### 2.4 시스템 트레이
 
@@ -91,7 +93,8 @@ crate 버전과 API는 각 단계를 시작할 때 최신 문서로 확인합니
 | CPU 속도 | `% Processor Performance` × 기준 클럭 |
 | 메모리 사용률 | `GlobalMemoryStatusEx` |
 | GPU 사용률·전용 메모리 (NVIDIA) | NVML |
-| GPU 사용률·전용 메모리 (그 외) | PDH `GPU Engine`, `GPU Adapter Memory` 카운터 |
+| GPU 사용률·전용 메모리 (그 외) | PDH `GPU Engine`, `GPU Adapter Memory` 카운터. 사용률은 엔진별로 프로세스 값을 더한 뒤 가장 바쁜 엔진의 값을 씁니다 |
+| GPU 목록·전용 메모리 전체 크기 (그 외) | DXGI 어댑터 열거 |
 
 ### 3.3 버전 규칙
 
@@ -174,7 +177,7 @@ C:\dev\infx\infx_hw_monitor
 ├─ src\
 │  ├─ infx_hw_monitor.rs   # 진입점, 메시지 루프
 │  ├─ version.rs           # v<메이저>.<커밋 수> 파싱·비교
-│  ├─ collector\           # cpu.rs, memory.rs, gpu_nvml.rs, gpu_pdh.rs, mod.rs(자동 감지)
+│  ├─ collector\           # cpu.rs, memory.rs, gpu_nvml.rs, gpu_pdh.rs, pdh.rs(PDH 래퍼), mod.rs(자동 감지)
 │  ├─ overlay\             # window.rs, render.rs, layout.rs
 │  ├─ tray.rs              # 트레이 아이콘·우클릭 메뉴
 │  ├─ settings.rs          # 설정 JSON 읽기·쓰기
