@@ -3,7 +3,7 @@
 이 문서는 INFX HW Monitor의 요구사항, 확정된 설계, 단계별 개발계획을 정리합니다.
 
 - 작성일: 2026-12-24
-- 상태: 구현 진행 중
+- 상태: 0~6단계 구현 완료, 7단계(현장 검증) 대기
 
 ---
 
@@ -185,6 +185,9 @@ crate 버전과 API는 각 단계를 시작할 때 최신 문서로 확인합니
 1. `build-new-release.bat` 한 번으로 release 빌드, 인스톨러 생성, W 드라이브 복사, GitHub Release 등록까지 처리합니다.
 2. GitHub tag와 Release 이름은 버전(`v0.123`)과 같게 하고, 인스톨러를 첨부합니다.
 3. 폐쇄망에는 `W:\inhouse\infx_hw_monitor`에서 해당 인스톨러 파일만 지정해 `devsync push --binary`로 전달합니다.
+4. 버전이 커밋 수로 정해지므로 `build-new-release.bat`는 커밋하지 않은 변경이 있거나 `main`이 `origin/main`과 다르면 중단합니다.
+5. `build-new-release.bat --no-github`는 GitHub Release 등록만 건너뜁니다.
+6. `W:\inhouse\infx_hw_monitor` 폴더가 없으면 중단합니다. 폴더는 미리 만들어 둡니다.
 
 ---
 

@@ -80,7 +80,7 @@ if not exist "%SETUP_EXE%" (
   call :Error "Missing installer: %SETUP_EXE%"
   goto fail
 )
-powershell.exe -NoProfile -Command "Get-FileHash -Algorithm SHA256 '%SETUP_EXE%' | Format-List"
+certutil -hashfile "%SETUP_EXE%" SHA256
 
 call :Step 4 "Copy installer to W drive"
 echo [INFO] Target directory: %W_RELEASE_DIR%
