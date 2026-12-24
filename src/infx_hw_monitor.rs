@@ -1,33 +1,87 @@
 //! INFX HW Monitor 진입점입니다.
 
+// 콘솔 창 없이 실행합니다. `--version`, `--dump`는 부모 콘솔에 출력합니다.
+#![windows_subsystem = "windows"]
+
 mod collector;
+mod overlay;
+mod settings;
+mod threshold;
 mod version;
 
 use std::error::Error;
 use std::thread::sleep;
 use std::time::Duration;
 
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, MB_ICONERROR, MB_ICONWARNING, MSG, TranslateMessage,
+};
+
 use collector::{Collector, GpuMode};
+use overlay::window;
 use version::Version;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const GIB: f64 = (1u64 << 30) as f64;
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
 
-    if has("--version") {
-        println!("{}", Version::current());
-        return Ok(());
+    if has("--version") || has("--dump") {
+        // 콘솔에서 실행했으면 그 콘솔에 출력합니다. 출력을 파일이나 파이프로 돌린 경우에는
+        // 붙을 콘솔이 없어도 그대로 출력됩니다.
+        // SAFETY: 별도 전제 조건이 없습니다.
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+
+        if has("--version") {
+            println!("{}", Version::current());
+            return;
+        }
+        let mode = if has("--pdh") {
+            GpuMode::PdhOnly
+        } else {
+            GpuMode::Auto
+        };
+        if let Err(e) = dump(mode) {
+            eprintln!("오류: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
-    let mode = if has("--pdh") {
-        GpuMode::PdhOnly
-    } else {
-        GpuMode::Auto
-    };
-    dump(mode)
+    if let Err(e) = run() {
+        window::notify(&format!("시작하지 못했습니다.\n{e}"), MB_ICONERROR);
+        std::process::exit(1);
+    }
+}
+
+/// 오버레이를 띄우고 메시지 루프를 돕니다.
+fn run() -> Result<(), Box<dyn Error>> {
+    // SAFETY: 창을 만들기 전에 한 번 호출합니다.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+
+    let settings_path = settings::path();
+    let (settings, notice) = settings::load(&settings_path);
+    if let Some(notice) = notice {
+        window::notify(&notice, MB_ICONWARNING);
+    }
+    window::create(settings, settings_path)?;
+
+    let mut message = MSG::default();
+    // SAFETY: message는 유효한 출력 포인터입니다. WM_QUIT을 받으면 0, 오류면 -1을 돌려줍니다.
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        // SAFETY: GetMessageW가 채운 메시지를 그대로 넘깁니다.
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
 }
 
 /// 수집한 값을 1초마다 콘솔에 출력합니다. Ctrl+C로 끝냅니다.

@@ -1,0 +1,608 @@
+//! 오버레이 창입니다. 테두리 없는 always-on-top layered window로 만듭니다.
+
+use std::cell::{Cell, RefCell};
+use std::error::Error;
+use std::path::PathBuf;
+
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, MONITOR_DEFAULTTONULL, MonitorFromRect,
+    ScreenToClient,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GetCursorPos,
+    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZENWSE, KillTimer,
+    LoadCursorW, MA_NOACTIVATE, MB_ICONERROR, MB_ICONWARNING, MB_OK, MESSAGEBOX_STYLE, MessageBoxW,
+    PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{HSTRING, w};
+
+use super::layout::layout;
+use super::metrics::{Levels, Metric, Value};
+use super::render::{Decorations, Renderer};
+use crate::collector::{Collector, GpuMode};
+use crate::settings::{self, FONT_SIZE_MAX, FONT_SIZE_MIN, Settings};
+use crate::threshold::Level;
+
+const APP_NAME: &str = "INFX HW Monitor";
+
+/// 값을 수집하고 다시 그리는 주기 타이머입니다.
+const TIMER_SAMPLE: usize = 1;
+/// 다른 창이 앞으로 나온 직후 topmost를 한 번 더 적용하는 타이머입니다.
+const TIMER_TOPMOST: usize = 2;
+
+const SAMPLE_INTERVAL_MS: u32 = 1000;
+/// 시작 직후 첫 수집까지의 간격입니다. 사용률 계산에는 두 번의 수집이 필요합니다.
+const FIRST_SAMPLE_DELAY_MS: u32 = 300;
+const TOPMOST_DELAY_MS: u32 = 150;
+/// 기본 위치에서 작업 영역 가장자리까지의 여백(픽셀)입니다.
+const DEFAULT_MARGIN: i32 = 12;
+
+thread_local! {
+    static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+    /// WinEvent 콜백에서 쓰는 오버레이 창 핸들입니다.
+    static OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
+}
+
+/// 마우스 드래그 상태입니다.
+enum Drag {
+    None,
+    /// 창을 옮기는 중입니다. 창 왼쪽 위에서 커서까지의 거리를 기억합니다.
+    Move {
+        offset: POINT,
+    },
+    /// 오른쪽 아래 손잡이로 크기를 바꾸는 중입니다.
+    Resize {
+        start_cursor: POINT,
+        start_size: (i32, i32),
+        start_font: f32,
+    },
+}
+
+pub struct Overlay {
+    hwnd: HWND,
+    renderer: Renderer,
+    collector: Collector,
+    levels: Levels,
+    metrics: Vec<Metric>,
+    settings: Settings,
+    settings_path: PathBuf,
+    dpi: u32,
+    size: (i32, i32),
+    /// 크기 조절 손잡이가 놓이는 영역의 오른쪽 아래 모서리(창 안 좌표)입니다.
+    grip_corner: (i32, i32),
+    drag: Drag,
+    /// 첫 수집을 마치고 창을 화면에 놓았는지 여부입니다.
+    placed: bool,
+    update_available: bool,
+}
+
+/// 오류를 메시지 창으로 알립니다.
+pub fn notify(text: &str, style: MESSAGEBOX_STYLE) {
+    // SAFETY: 문자열은 호출 동안 유효합니다.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            &HSTRING::from(APP_NAME),
+            MB_OK | style,
+        );
+    }
+}
+
+/// 계속 실행할 수 없는 오류를 알리고 메시지 루프를 끝냅니다.
+fn fail(error: &dyn Error) {
+    notify(&format!("오류가 발생해 종료합니다.\n{error}"), MB_ICONERROR);
+    // SAFETY: 메시지 루프가 있는 스레드에서 호출합니다.
+    unsafe { PostQuitMessage(1) };
+}
+
+/// 오버레이 창을 만들고 주기 수집을 시작합니다. 메시지 루프가 있는 스레드에서 호출합니다.
+pub fn create(settings: Settings, settings_path: PathBuf) -> Result<(), Box<dyn Error>> {
+    let collector = Collector::new(GpuMode::Auto)?;
+    let renderer = Renderer::new()?;
+
+    // SAFETY: 창 클래스와 창을 유효한 인자로 만들고, 만든 핸들만 사용합니다.
+    let hwnd = unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class_name = w!("InfxHwMonitorOverlay");
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: class_name,
+            ..Default::default()
+        });
+        let hwnd = CreateWindowExW(
+            // TOOLWINDOW: 작업표시줄에 단추를 만들지 않습니다.
+            // NOACTIVATE: 오버레이를 클릭해도 작업 중인 창의 포커스를 뺏지 않습니다.
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name,
+            &HSTRING::from(APP_NAME),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        SetTimer(Some(hwnd), TIMER_SAMPLE, FIRST_SAMPLE_DELAY_MS, None);
+        // 다른 창이 앞으로 나올 때마다 topmost를 다시 적용합니다.
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        hwnd
+    };
+
+    // SAFETY: hwnd는 방금 만든 유효한 창입니다.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let overlay = Overlay {
+        hwnd,
+        renderer,
+        collector,
+        levels: Levels::default(),
+        metrics: Vec::new(),
+        settings,
+        settings_path,
+        dpi,
+        size: (0, 0),
+        grip_corner: (0, 0),
+        drag: Drag::None,
+        placed: false,
+        update_available: false,
+    };
+    overlay.apply_click_through();
+
+    OVERLAY_HWND.set(hwnd.0 as isize);
+    OVERLAY.set(Some(overlay));
+    Ok(())
+}
+
+/// 오버레이 상태에 접근합니다. 오버레이가 없거나 이미 사용 중이면 `None`을 돌려줍니다.
+pub fn with<T>(f: impl FnOnce(&mut Overlay) -> T) -> Option<T> {
+    OVERLAY.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        guard.as_mut().map(f)
+    })
+}
+
+impl Overlay {
+    #[allow(dead_code, reason = "3단계 트레이·설정 창에서 사용합니다")]
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// 설정을 바꾸고 화면과 설정 파일에 바로 반영합니다.
+    #[allow(dead_code, reason = "3단계 트레이·설정 창에서 사용합니다")]
+    pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.settings);
+        self.apply_click_through();
+        self.apply_visibility();
+        if let Err(e) = self.render() {
+            return fail(&e);
+        }
+        self.save_settings();
+    }
+
+    /// 새 버전이 있다는 표시를 켜거나 끕니다.
+    #[allow(dead_code, reason = "3단계 트레이·설정 창에서 사용합니다")]
+    pub fn set_update_available(&mut self, available: bool) {
+        if self.update_available != available {
+            self.update_available = available;
+            if let Err(e) = self.render() {
+                fail(&e);
+            }
+        }
+    }
+
+    fn save_settings(&self) {
+        if let Err(e) = settings::save(&self.settings, &self.settings_path) {
+            notify(
+                &format!(
+                    "설정을 저장하지 못했습니다.\n{}\n{e}",
+                    self.settings_path.display()
+                ),
+                MB_ICONWARNING,
+            );
+        }
+    }
+
+    /// 값을 수집하고 다시 그립니다.
+    fn tick(&mut self) -> windows::core::Result<()> {
+        self.metrics = match self.collector.sample() {
+            Ok(snapshot) => self.levels.metrics(&snapshot, &self.settings.thresholds),
+            Err(e) => vec![Metric {
+                label: String::new(),
+                values: vec![Value {
+                    text: format!("수집 오류: {e}"),
+                    template: "",
+                    level: Level::Danger,
+                    bar: None,
+                }],
+            }],
+        };
+        self.render()?;
+
+        if !self.placed {
+            self.placed = true;
+            self.place();
+            self.apply_visibility();
+            // SAFETY: hwnd는 유효한 창입니다. 같은 ID로 다시 설정하면 주기가 바뀝니다.
+            unsafe { SetTimer(Some(self.hwnd), TIMER_SAMPLE, SAMPLE_INTERVAL_MS, None) };
+        }
+        self.raise();
+        Ok(())
+    }
+
+    /// 현재 값과 설정으로 창 내용을 다시 그립니다. 창 크기는 내용에 맞춰집니다.
+    fn render(&mut self) -> windows::core::Result<()> {
+        let font_pixels = self.settings.font_size * self.dpi as f32 / 96.0;
+        self.renderer
+            .set_font(&self.settings.font_family, font_pixels)?;
+        let layout = self
+            .renderer
+            .with_measure(|measure| layout(self.settings.style, &self.metrics, measure));
+        let decorations = Decorations {
+            grip: self.is_interactive(),
+            update_badge: self.update_available,
+        };
+        let (dc, width, height) = self.renderer.draw(&layout, decorations)?;
+        self.size = (width, height);
+        let frame = layout.frame();
+        self.grip_corner = (frame.right().ceil() as i32, frame.bottom().ceil() as i32);
+
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (f32::from(self.settings.opacity) / 100.0 * 255.0).round() as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: dc에는 width×height 크기의 그림이 있고, 포인터 인자는 호출 동안 유효합니다.
+        unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                None,
+                Some(&SIZE {
+                    cx: width,
+                    cy: height,
+                }),
+                Some(dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    }
+
+    /// 드래그로 옮기거나 크기를 바꿀 수 있는 상태인지 여부입니다.
+    fn is_interactive(&self) -> bool {
+        !self.settings.locked && !self.settings.click_through
+    }
+
+    /// 창을 저장된 위치에 놓습니다. 저장된 위치가 없거나 화면 밖이면 기본 위치에 놓습니다.
+    fn place(&mut self) {
+        let (width, height) = self.size;
+        let saved = self.settings.position.filter(|&(x, y)| {
+            let rect = RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            };
+            // SAFETY: rect는 유효한 포인터입니다.
+            !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }.is_invalid()
+        });
+        let (x, y) = saved.unwrap_or_else(|| {
+            // 주 모니터 작업 영역의 오른쪽 아래입니다.
+            let mut area = RECT::default();
+            // SAFETY: area는 RECT 크기의 유효한 출력 포인터입니다.
+            let found = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some((&raw mut area).cast()),
+                    Default::default(),
+                )
+            };
+            match found {
+                Ok(()) => (
+                    area.right - width - DEFAULT_MARGIN,
+                    area.bottom - height - DEFAULT_MARGIN,
+                ),
+                Err(_) => (DEFAULT_MARGIN, DEFAULT_MARGIN),
+            }
+        });
+        self.move_to(x, y);
+    }
+
+    fn move_to(&self, x: i32, y: i32) {
+        // SAFETY: hwnd는 유효한 창입니다.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    /// 다른 topmost 창(작업표시줄 등) 위로 다시 올립니다.
+    fn raise(&self) {
+        raise(self.hwnd);
+    }
+
+    fn apply_visibility(&self) {
+        if !self.placed {
+            return;
+        }
+        let command = if self.settings.visible {
+            SW_SHOWNOACTIVATE
+        } else {
+            SW_HIDE
+        };
+        // SAFETY: hwnd는 유효한 창입니다.
+        let _ = unsafe { ShowWindow(self.hwnd, command) };
+    }
+
+    /// 클릭 통과 설정에 맞춰 창 스타일을 바꿉니다.
+    fn apply_click_through(&self) {
+        // SAFETY: hwnd는 유효한 창입니다.
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let transparent = WS_EX_TRANSPARENT.0 as isize;
+            let style = if self.settings.click_through {
+                style | transparent
+            } else {
+                style & !transparent
+            };
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style);
+        }
+    }
+
+    /// 창 안의 점이 크기 조절 손잡이 위에 있는지 여부입니다.
+    fn in_grip(&self, point: POINT) -> bool {
+        let grip = (self.renderer.line_height() * 0.6).max(10.0) as i32;
+        let (right, bottom) = self.grip_corner;
+        (right - grip..=right).contains(&point.x) && (bottom - grip..=bottom).contains(&point.y)
+    }
+
+    fn begin_drag(&mut self, client: POINT) {
+        if !self.is_interactive() {
+            return;
+        }
+        self.drag = if self.in_grip(client) {
+            Drag::Resize {
+                start_cursor: cursor_position(),
+                start_size: self.size,
+                start_font: self.settings.font_size,
+            }
+        } else {
+            Drag::Move { offset: client }
+        };
+        // SAFETY: hwnd는 유효한 창입니다.
+        unsafe { SetCapture(self.hwnd) };
+    }
+
+    fn drag_to(&mut self, cursor: POINT) -> windows::core::Result<()> {
+        match self.drag {
+            Drag::None => {}
+            Drag::Move { offset } => self.move_to(cursor.x - offset.x, cursor.y - offset.y),
+            Drag::Resize {
+                start_cursor,
+                start_size,
+                start_font,
+            } => {
+                // 창 크기는 글자 크기에 비례하므로, 끌어당긴 비율만큼 글자 크기를 바꿉니다.
+                let ratio_x =
+                    (start_size.0 + cursor.x - start_cursor.x) as f32 / start_size.0 as f32;
+                let ratio_y =
+                    (start_size.1 + cursor.y - start_cursor.y) as f32 / start_size.1 as f32;
+                let font = resized_font(start_font, ratio_x.max(ratio_y));
+                if font != self.settings.font_size {
+                    self.settings.font_size = font;
+                    self.render()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 드래그를 끝내고 위치와 글자 크기를 저장합니다.
+    fn end_drag(&mut self) {
+        if matches!(self.drag, Drag::None) {
+            return;
+        }
+        self.drag = Drag::None;
+        // SAFETY: 이 스레드가 가진 캡처를 놓습니다.
+        let _ = unsafe { ReleaseCapture() };
+
+        let mut rect = RECT::default();
+        // SAFETY: hwnd는 유효한 창이고 rect는 유효한 출력 포인터입니다.
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_ok() {
+            self.settings.position = Some((rect.left, rect.top));
+        }
+        self.save_settings();
+    }
+}
+
+/// 끌어당긴 비율에 맞는 글자 크기를 구합니다. 0.5 단위로 맞추고 허용 범위로 자릅니다.
+fn resized_font(start_font: f32, ratio: f32) -> f32 {
+    ((start_font * ratio * 2.0).round() / 2.0).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
+}
+
+fn cursor_position() -> POINT {
+    let mut point = POINT::default();
+    // SAFETY: point는 유효한 출력 포인터입니다.
+    let _ = unsafe { GetCursorPos(&mut point) };
+    point
+}
+
+fn raise(hwnd: HWND) {
+    // SAFETY: hwnd는 유효한 창입니다.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// lParam의 하위·상위 16비트에서 부호 있는 좌표를 읽습니다.
+fn point_from_lparam(lparam: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lparam.0 as u16 as i16),
+        y: i32::from((lparam.0 >> 16) as u16 as i16),
+    }
+}
+
+/// 다른 창이 앞으로 나왔을 때 호출됩니다.
+extern "system" fn foreground_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let hwnd = HWND(OVERLAY_HWND.get() as *mut _);
+    if hwnd.is_invalid() {
+        return;
+    }
+    raise(hwnd);
+    // 작업표시줄은 클릭된 뒤 조금 늦게 자신을 앞으로 올리므로 잠시 뒤에 한 번 더 올립니다.
+    // SAFETY: hwnd는 유효한 창입니다.
+    unsafe { SetTimer(Some(hwnd), TIMER_TOPMOST, TOPMOST_DELAY_MS, None) };
+}
+
+extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let handled = with(|overlay| -> Option<LRESULT> {
+        let result = match message {
+            WM_TIMER if wparam.0 == TIMER_SAMPLE => overlay.tick(),
+            WM_TIMER if wparam.0 == TIMER_TOPMOST => {
+                // SAFETY: hwnd는 유효한 창입니다.
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOPMOST) };
+                overlay.raise();
+                Ok(())
+            }
+            WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
+            WM_LBUTTONDOWN => {
+                overlay.begin_drag(point_from_lparam(lparam));
+                Ok(())
+            }
+            WM_MOUSEMOVE => overlay.drag_to(cursor_position()),
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                overlay.end_drag();
+                Ok(())
+            }
+            WM_SETCURSOR if (lparam.0 as u32 & 0xFFFF) == HTCLIENT => {
+                let mut point = cursor_position();
+                // SAFETY: hwnd는 유효한 창이고 point는 유효한 포인터입니다.
+                let _ = unsafe { ScreenToClient(hwnd, &mut point) };
+                let cursor = if overlay.is_interactive() && overlay.in_grip(point) {
+                    IDC_SIZENWSE
+                } else {
+                    IDC_ARROW
+                };
+                // SAFETY: 시스템 커서를 불러와 설정합니다.
+                unsafe {
+                    if let Ok(cursor) = LoadCursorW(None, cursor) {
+                        SetCursor(Some(cursor));
+                    }
+                }
+                return Some(LRESULT(1));
+            }
+            WM_DPICHANGED => {
+                overlay.dpi = (wparam.0 & 0xFFFF) as u32;
+                overlay.render()
+            }
+            // 닫기 요청(Alt+F4 등)으로는 종료하지 않습니다. 종료는 트레이 메뉴에서만 합니다.
+            WM_CLOSE => Ok(()),
+            _ => return None,
+        };
+        if let Err(e) = result {
+            fail(&e);
+        }
+        Some(LRESULT(0))
+    });
+
+    match handled.flatten() {
+        Some(result) => result,
+        None => {
+            if message == WM_DESTROY {
+                // SAFETY: 메시지 루프가 있는 스레드에서 호출합니다.
+                unsafe { PostQuitMessage(0) };
+            }
+            // SAFETY: 받은 인자를 그대로 넘깁니다.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 끌어당긴_비율만큼_글자_크기를_바꾼다() {
+        assert_eq!(resized_font(13.0, 1.0), 13.0);
+        assert_eq!(resized_font(13.0, 2.0), 26.0);
+        assert_eq!(resized_font(20.0, 0.5), 10.0);
+    }
+
+    #[test]
+    fn 글자_크기는_반_단위로_맞춘다() {
+        assert_eq!(resized_font(13.0, 1.1), 14.5);
+        assert_eq!(resized_font(13.0, 1.01), 13.0);
+    }
+
+    #[test]
+    fn 글자_크기는_허용_범위를_벗어나지_않는다() {
+        assert_eq!(resized_font(13.0, 0.01), FONT_SIZE_MIN);
+        assert_eq!(resized_font(13.0, 100.0), FONT_SIZE_MAX);
+        assert_eq!(resized_font(13.0, -3.0), FONT_SIZE_MIN);
+    }
+
+    #[test]
+    fn lparam에서_음수_좌표를_읽는다() {
+        let lparam = LPARAM(((-5i16 as u16 as isize) << 16) | (-20i16 as u16 as isize));
+        let point = point_from_lparam(lparam);
+        assert_eq!((point.x, point.y), (-20, -5));
+    }
+}
