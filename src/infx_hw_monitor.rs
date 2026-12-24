@@ -4,22 +4,26 @@
 #![windows_subsystem = "windows"]
 
 mod collector;
+mod icon;
 mod overlay;
 mod settings;
+mod settings_window;
 mod threshold;
+mod tray;
 mod version;
 
 use std::error::Error;
 use std::thread::sleep;
 use std::time::Duration;
 
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MB_ICONERROR, MB_ICONWARNING, MSG, TranslateMessage,
 };
+
+use windows::core::w;
 
 use collector::{Collector, GpuMode};
 use overlay::window;
@@ -62,19 +66,29 @@ fn main() {
 
 /// 오버레이를 띄우고 메시지 루프를 돕니다.
 fn run() -> Result<(), Box<dyn Error>> {
-    // SAFETY: 창을 만들기 전에 한 번 호출합니다.
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+    // 이미 실행 중이면 조용히 끝냅니다.
+    // SAFETY: 이름 문자열은 상수이고, 만든 핸들은 프로세스가 끝날 때까지 유지합니다.
+    let _mutex = unsafe { CreateMutexW(None, false, w!("Local\\InfxHwMonitorSingleInstance"))? };
+    // SAFETY: 바로 앞 호출의 오류 코드를 읽습니다.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return Ok(());
+    }
 
     let settings_path = settings::path();
     let (settings, notice) = settings::load(&settings_path);
     if let Some(notice) = notice {
         window::notify(&notice, MB_ICONWARNING);
     }
+    tray::create(&settings)?;
     window::create(settings, settings_path)?;
 
     let mut message = MSG::default();
     // SAFETY: message는 유효한 출력 포인터입니다. WM_QUIT을 받으면 0, 오류면 -1을 돌려줍니다.
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        // 설정 창의 Tab 이동 등은 대화 상자 방식으로 처리합니다.
+        if settings_window::handle_dialog_message(&message) {
+            continue;
+        }
         // SAFETY: GetMessageW가 채운 메시지를 그대로 넘깁니다.
         unsafe {
             let _ = TranslateMessage(&message);

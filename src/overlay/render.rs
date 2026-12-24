@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
 };
-use windows::core::{HSTRING, Result, w};
+use windows::core::{BOOL, HSTRING, Result, w};
 
 use super::layout::{Item, Layout, Measure, Rect};
 use crate::threshold::Level;
@@ -139,6 +139,38 @@ pub struct Decorations {
     pub grip: bool,
     /// 새 버전이 있다는 표시를 그립니다.
     pub update_badge: bool,
+}
+
+/// 시스템에 설치된 글꼴 패밀리 이름 목록입니다. 한국어 이름이 있으면 한국어 이름을 씁니다.
+pub fn font_families() -> Result<Vec<String>> {
+    // SAFETY: DirectWrite 호출의 포인터 인자는 모두 호출 동안 유효합니다.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let mut collection = None;
+        factory.GetSystemFontCollection(&mut collection, false)?;
+        let collection = collection.expect("성공하면 글꼴 목록을 돌려줍니다");
+
+        let mut families = Vec::new();
+        for index in 0..collection.GetFontFamilyCount() {
+            let names = collection.GetFontFamily(index)?.GetFamilyNames()?;
+            let mut name_index = 0;
+            let mut exists = BOOL(0);
+            for locale in [w!("ko-kr"), w!("en-us")] {
+                names.FindLocaleName(locale, &mut name_index, &mut exists)?;
+                if exists.as_bool() {
+                    break;
+                }
+            }
+            if !exists.as_bool() {
+                name_index = 0;
+            }
+            let mut name = vec![0u16; names.GetStringLength(name_index)? as usize + 1];
+            names.GetString(name_index, &mut name)?;
+            name.pop();
+            families.push(String::from_utf16_lossy(&name));
+        }
+        Ok(families)
+    }
 }
 
 pub struct Renderer {

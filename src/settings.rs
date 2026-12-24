@@ -238,6 +238,21 @@ mod tests {
     }
 
     #[test]
+    fn 기준값_하나만_적어도_나머지는_기본값으로_채운다() {
+        let dir = TempDir::new("partial_threshold");
+        fs::write(dir.file(), r#"{"thresholds":{"cpu":{"warning":50}}}"#).unwrap();
+        let (settings, notice) = load(&dir.file());
+        assert_eq!(notice, None);
+        assert_eq!(
+            settings.thresholds.cpu,
+            Threshold {
+                warning: 50.0,
+                danger: 90.0
+            }
+        );
+    }
+
+    #[test]
     fn 모르는_항목은_무시한다() {
         let dir = TempDir::new("unknown");
         fs::write(dir.file(), r#"{"opacity":40,"future_option":true}"#).unwrap();

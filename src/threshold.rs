@@ -17,6 +17,7 @@ pub enum Level {
 
 /// 한 항목의 주의·위험 기준값(%)입니다.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Threshold {
     pub warning: f32,
     pub danger: f32,

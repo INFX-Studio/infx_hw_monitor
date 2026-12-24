@@ -16,15 +16,16 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZENWSE, KillTimer,
-    LoadCursorW, MA_NOACTIVATE, MB_ICONERROR, MB_ICONWARNING, MB_OK, MESSAGEBOX_STYLE, MessageBoxW,
-    PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZENWSE, KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONERROR, MB_ICONWARNING, MB_OK,
+    MESSAGEBOX_STYLE, MessageBoxW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA,
+    UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, w};
 
@@ -34,6 +35,7 @@ use super::render::{Decorations, Renderer};
 use crate::collector::{Collector, GpuMode};
 use crate::settings::{self, FONT_SIZE_MAX, FONT_SIZE_MIN, Settings};
 use crate::threshold::Level;
+use crate::tray;
 
 const APP_NAME: &str = "INFX HW Monitor";
 
@@ -187,13 +189,11 @@ pub fn with<T>(f: impl FnOnce(&mut Overlay) -> T) -> Option<T> {
 }
 
 impl Overlay {
-    #[allow(dead_code, reason = "3단계 트레이·설정 창에서 사용합니다")]
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
     /// 설정을 바꾸고 화면과 설정 파일에 바로 반영합니다.
-    #[allow(dead_code, reason = "3단계 트레이·설정 창에서 사용합니다")]
     pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings)) {
         change(&mut self.settings);
         self.apply_click_through();
@@ -201,11 +201,12 @@ impl Overlay {
         if let Err(e) = self.render() {
             return fail(&e);
         }
+        tray::sync(&self.settings);
         self.save_settings();
     }
 
     /// 새 버전이 있다는 표시를 켜거나 끕니다.
-    #[allow(dead_code, reason = "3단계 트레이·설정 창에서 사용합니다")]
+    #[allow(dead_code, reason = "5단계 업데이트에서 사용합니다")]
     pub fn set_update_available(&mut self, available: bool) {
         if self.update_available != available {
             self.update_available = available;
@@ -245,7 +246,7 @@ impl Overlay {
 
         if !self.placed {
             self.placed = true;
-            self.place();
+            self.place()?;
             self.apply_visibility();
             // SAFETY: hwnd는 유효한 창입니다. 같은 ID로 다시 설정하면 주기가 바뀝니다.
             unsafe { SetTimer(Some(self.hwnd), TIMER_SAMPLE, SAMPLE_INTERVAL_MS, None) };
@@ -302,7 +303,7 @@ impl Overlay {
     }
 
     /// 창을 저장된 위치에 놓습니다. 저장된 위치가 없거나 화면 밖이면 기본 위치에 놓습니다.
-    fn place(&mut self) {
+    fn place(&mut self) -> windows::core::Result<()> {
         let (width, height) = self.size;
         let saved = self.settings.position.filter(|&(x, y)| {
             let rect = RECT {
@@ -334,12 +335,13 @@ impl Overlay {
                 Err(_) => (DEFAULT_MARGIN, DEFAULT_MARGIN),
             }
         });
-        self.move_to(x, y);
+        self.move_to(x, y)
     }
 
-    fn move_to(&self, x: i32, y: i32) {
+    /// 창을 옮깁니다. 배율이 다른 모니터로 넘어갔으면 새 배율로 다시 그립니다.
+    fn move_to(&mut self, x: i32, y: i32) -> windows::core::Result<()> {
         // SAFETY: hwnd는 유효한 창입니다.
-        let _ = unsafe {
+        let dpi = unsafe {
             SetWindowPos(
                 self.hwnd,
                 None,
@@ -348,8 +350,16 @@ impl Overlay {
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )
+            )?;
+            // 이 호출 안에서 오는 WM_DPICHANGED는 오버레이 상태를 쓰는 중이라 처리하지
+            // 못하므로 여기서 직접 확인합니다.
+            GetDpiForWindow(self.hwnd)
         };
+        if dpi != self.dpi {
+            self.dpi = dpi;
+            self.render()?;
+        }
+        Ok(())
     }
 
     /// 다른 topmost 창(작업표시줄 등) 위로 다시 올립니다.
@@ -412,7 +422,7 @@ impl Overlay {
     fn drag_to(&mut self, cursor: POINT) -> windows::core::Result<()> {
         match self.drag {
             Drag::None => {}
-            Drag::Move { offset } => self.move_to(cursor.x - offset.x, cursor.y - offset.y),
+            Drag::Move { offset } => self.move_to(cursor.x - offset.x, cursor.y - offset.y)?,
             Drag::Resize {
                 start_cursor,
                 start_size,
@@ -423,7 +433,13 @@ impl Overlay {
                     (start_size.0 + cursor.x - start_cursor.x) as f32 / start_size.0 as f32;
                 let ratio_y =
                     (start_size.1 + cursor.y - start_cursor.y) as f32 / start_size.1 as f32;
-                let font = resized_font(start_font, ratio_x.max(ratio_y));
+                // 더 많이 끌어당긴 방향을 따릅니다. 납작한 가로형에서도 좌우로 끌어 조절할 수 있습니다.
+                let ratio = if (ratio_x - 1.0).abs() >= (ratio_y - 1.0).abs() {
+                    ratio_x
+                } else {
+                    ratio_y
+                };
+                let font = resized_font(start_font, ratio);
                 if font != self.settings.font_size {
                     self.settings.font_size = font;
                     self.render()?;
@@ -449,6 +465,13 @@ impl Overlay {
         }
         self.save_settings();
     }
+}
+
+/// 프로그램을 끝냅니다. 트레이 메뉴의 종료에서 호출합니다.
+pub fn quit() {
+    let hwnd = HWND(OVERLAY_HWND.get() as *mut _);
+    // SAFETY: 오버레이 창을 없애면 WM_DESTROY에서 메시지 루프를 끝냅니다.
+    let _ = unsafe { DestroyWindow(hwnd) };
 }
 
 /// 끌어당긴 비율에 맞는 글자 크기를 구합니다. 0.5 단위로 맞추고 허용 범위로 자릅니다.
@@ -552,8 +575,12 @@ extern "system" fn window_proc(
                 overlay.dpi = (wparam.0 & 0xFFFF) as u32;
                 overlay.render()
             }
-            // 닫기 요청(Alt+F4 등)으로는 종료하지 않습니다. 종료는 트레이 메뉴에서만 합니다.
-            WM_CLOSE => Ok(()),
+            // 닫기 요청(Alt+F4 등)으로는 종료하지 않고 오버레이를 숨겨 트레이로 들어갑니다.
+            // 종료는 트레이 메뉴에서만 합니다.
+            WM_CLOSE => {
+                overlay.update_settings(|settings| settings.visible = false);
+                Ok(())
+            }
             _ => return None,
         };
         if let Err(e) = result {

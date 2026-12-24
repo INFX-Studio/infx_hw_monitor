@@ -60,6 +60,8 @@ INFX HW Monitor는 CPU, 메모리, GPU 사용량을 화면 위 오버레이로 �
 1. 프로그램은 시스템 트레이에 상주합니다.
 2. 닫기를 눌러도 종료하지 않고 트레이로 들어갑니다.
 3. 종료는 트레이 아이콘 우클릭 메뉴에서만 할 수 있습니다.
+4. 트레이 아이콘을 왼쪽 버튼으로 누르면 오버레이 표시와 숨김을 바꿉니다.
+5. 프로그램은 한 번에 하나만 실행됩니다. 이미 실행 중이면 새로 실행한 쪽이 바로 끝납니다.
 
 ### 2.5 자동 업데이트 (필수)
 
@@ -78,7 +80,9 @@ INFX HW Monitor는 CPU, 메모리, GPU 사용량을 화면 위 오버레이로 �
 | Win32·PDH 호출 | `windows` crate | CPU 사용률·속도, 메모리, PDH GPU 카운터 |
 | GPU (NVIDIA) | `nvml-wrapper` | `nvml.dll`을 실행 중에 불러옵니다 |
 | 오버레이 창 | Win32 layered window + Direct2D/DirectWrite | 직접 구현합니다. Direct2D는 소프트웨어 렌더 타깃(`ID2D1DCRenderTarget`)으로 메모리 비트맵에 그리고 `UpdateLayeredWindow`로 표시합니다 |
-| 트레이 | `tray-icon` | |
+| 트레이 | `tray-icon` | 메뉴는 함께 제공되는 `muda`를 씁니다 |
+| 설정 창 | Win32 공용 컨트롤 | 직접 구현합니다. 매니페스트로 comctl32 v6과 PerMonitorV2 DPI 인식을 켭니다 |
+| exe 리소스 | `winresource` (build 전용) | 아이콘, 버전 정보, 매니페스트를 넣습니다 |
 | 설정 저장 | `serde` + JSON | |
 | 인스톨러 | Inno Setup | |
 
@@ -164,6 +168,8 @@ crate 버전과 API는 각 단계를 시작할 때 최신 문서로 확인합니
 | 글꼴 | 시스템에 설치된 글꼴 중 선택 |
 | 임계치 기준값 | CPU 사용률, 메모리 사용률, GPU 사용률, 전용 GPU 메모리 사용률 각각의 주의·위험 기준값 |
 
+글자 크기는 0.5 단위로 고릅니다. 임계치 기준값이 올바르지 않으면(숫자가 아님, 0~100 밖, 주의가 위험 이상) 창에 안내를 표시하고 그 값은 반영하지 않습니다.
+
 ### 3.8 릴리스
 
 1. `build-new-release.bat` 한 번으로 release 빌드, 인스톨러 생성, W 드라이브 복사, GitHub Release 등록까지 처리합니다.
@@ -177,13 +183,14 @@ crate 버전과 API는 각 단계를 시작할 때 최신 문서로 확인합니
 ```
 C:\dev\infx\infx_hw_monitor
 ├─ Cargo.toml              # [[bin]] name = infx_hw_monitor, path = src/infx_hw_monitor.rs
-├─ build.rs                # 커밋 수 → 버전 주입, exe 아이콘·버전 리소스
+├─ build.rs                # 커밋 수 → 버전 주입, exe 아이콘·버전 리소스·매니페스트
 ├─ src\
 │  ├─ infx_hw_monitor.rs   # 진입점, 메시지 루프
 │  ├─ version.rs           # v<메이저>.<커밋 수> 파싱·비교
 │  ├─ collector\           # cpu.rs, memory.rs, gpu_nvml.rs, gpu_pdh.rs, pdh.rs(PDH 래퍼), mod.rs(자동 감지)
 │  ├─ threshold.rs         # 임계치 기준값, 색상 단계 판정
 │  ├─ overlay\             # window.rs, render.rs, layout.rs, metrics.rs(수집 값 → 표시 항목)
+│  ├─ icon.rs              # 아이콘 그림 (트레이 아이콘과 exe 아이콘이 함께 씁니다)
 │  ├─ tray.rs              # 트레이 아이콘·우클릭 메뉴
 │  ├─ settings.rs          # 설정 JSON 읽기·쓰기
 │  ├─ settings_window.rs   # 설정 창 (표시 스타일, 투명도, 글자 크기, 글꼴, 항목별 임계치 기준값)
