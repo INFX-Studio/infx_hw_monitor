@@ -7,11 +7,13 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, MONITOR_DEFAULTTONULL, MonitorFromRect,
     ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -27,6 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
+};
+use windows::core::PCWSTR;
 use windows::core::{HSTRING, w};
 
 use super::layout::layout;
@@ -118,7 +124,7 @@ pub fn create(settings: Settings, settings_path: PathBuf) -> Result<(), Box<dyn 
     // SAFETY: 창 클래스와 창을 유효한 인자로 만들고, 만든 핸들만 사용합니다.
     let hwnd = unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class_name = w!("InfxHwMonitorOverlay");
+        let class_name = CLASS_NAME;
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
@@ -467,6 +473,36 @@ impl Overlay {
     }
 }
 
+/// 오버레이 창의 클래스 이름입니다.
+const CLASS_NAME: PCWSTR = w!("InfxHwMonitorOverlay");
+
+/// 다른 프로세스(`--quit`)가 보내는 종료 요청 메시지입니다.
+const WM_QUIT_REQUEST: u32 = WM_APP + 1;
+
+/// 종료 요청 뒤 프로그램이 끝나기를 기다리는 시간(밀리초)입니다.
+const QUIT_WAIT_MS: u32 = 15_000;
+
+/// 실행 중인 프로그램에 종료를 요청하고 끝날 때까지 기다립니다. 인스톨러가 파일을 바꾸기 전에 씁니다.
+/// 실행 중인 프로그램이 없거나 끝났으면 `true`, 기다려도 끝나지 않았으면 `false`를 돌려줍니다.
+pub fn quit_running() -> bool {
+    // SAFETY: 클래스 이름은 유효한 문자열이고, 받은 창 핸들과 프로세스 핸들은 이 블록 안에서만 씁니다.
+    unsafe {
+        let Ok(hwnd) = FindWindowW(CLASS_NAME, None) else {
+            return true;
+        };
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            // 창을 찾은 뒤 그 사이에 프로그램이 끝났습니다.
+            return true;
+        };
+        let _ = PostMessageW(Some(hwnd), WM_QUIT_REQUEST, WPARAM(0), LPARAM(0));
+        let exited = WaitForSingleObject(process, QUIT_WAIT_MS) == WAIT_OBJECT_0;
+        let _ = CloseHandle(process);
+        exited
+    }
+}
+
 /// 프로그램을 끝냅니다. 트레이 메뉴의 종료에서 호출합니다.
 pub fn quit() {
     let hwnd = HWND(OVERLAY_HWND.get() as *mut _);
@@ -535,6 +571,10 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_QUIT_REQUEST {
+        quit();
+        return LRESULT(0);
+    }
     let handled = with(|overlay| -> Option<LRESULT> {
         let result = match message {
             WM_TIMER if wparam.0 == TIMER_SAMPLE => overlay.tick(),

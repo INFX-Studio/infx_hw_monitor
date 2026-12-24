@@ -36,6 +36,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
 
+    if has("--quit") {
+        // 인스톨러가 파일을 바꾸거나 제거하기 전에 실행 중인 프로그램을 끝낼 때 씁니다.
+        std::process::exit(if window::quit_running() { 0 } else { 1 });
+    }
+
     if has("--version") || has("--dump") {
         // 콘솔에서 실행했으면 그 콘솔에 출력합니다. 출력을 파일이나 파이프로 돌린 경우에는
         // 붙을 콘솔이 없어도 그대로 출력됩니다.
