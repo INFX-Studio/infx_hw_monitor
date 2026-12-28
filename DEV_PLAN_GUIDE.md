@@ -121,7 +121,7 @@ crate 버전과 API는 각 단계를 시작할 때 최신 문서로 확인합니
 | 항목 | 내용 |
 | --- | --- |
 | 인스톨러 파일명 | `install_infx_hw_monitor_v0.000.exe` |
-| 인스톨러 저장 위치 | `W:\inhouse\infx_hw_monitor` |
+| 인스톨러 저장 위치 | `W:\inhouse\infx_hw_monitor` (폐쇄망. 오픈망 개발환경에는 두지 않습니다) |
 | 설치 경로 | `%LOCALAPPDATA%\Programs\infx\infx_hw_monitor` |
 | 설치 권한 | 일반 사용자 (`PrivilegesRequired=lowest`) |
 | 자동 실행 등록 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
@@ -188,12 +188,11 @@ crate 버전과 API는 각 단계를 시작할 때 최신 문서로 확인합니
 
 ### 3.8 릴리스
 
-1. `build-new-release.bat` 한 번으로 release 빌드, 인스톨러 생성, W 드라이브 복사, GitHub Release 등록까지 처리합니다.
+1. `build-new-release.bat` 한 번으로 release 빌드, 인스톨러 생성(`installer\output`), GitHub Release 등록까지 처리합니다. 개발환경의 W 드라이브에는 인스톨러를 복사하지 않습니다.
 2. GitHub tag와 Release 이름은 버전(`v0.123`)과 같게 하고, 인스톨러를 첨부합니다.
-3. 폐쇄망에는 `W:\inhouse\infx_hw_monitor`에서 해당 인스톨러 파일만 지정해 `devsync push --binary`로 전달합니다.
+3. 폐쇄망에는 `installer\output`의 해당 인스톨러 파일만 지정해 `devsync push --binary`로 전달하고, 폐쇄망에서 `W:\inhouse\infx_hw_monitor`에 둡니다.
 4. 버전이 커밋 수로 정해지므로 `build-new-release.bat`는 커밋하지 않은 변경이 있거나 `main`이 `origin/main`과 다르면 중단합니다.
 5. `build-new-release.bat --no-github`는 GitHub Release 등록만 건너뜁니다.
-6. `W:\inhouse\infx_hw_monitor` 폴더가 없으면 중단합니다. 폴더는 미리 만들어 둡니다.
 
 ---
 
@@ -232,7 +231,7 @@ C:\dev\infx\infx_hw_monitor
 | 3. 트레이·설정 | 트레이 아이콘, 닫기 시 트레이로 이동, 우클릭 메뉴, 설정 창(표시 스타일, 투명도, 글자 크기, 글꼴, 항목별 임계치 기준값), 설정 저장·복원, 중복 실행 방지 | 설정 창에서 바꾼 값이 바로 반영되고, 다시 실행하면 위치·크기와 설정 창의 모든 값이 복원되며, 종료는 트레이 메뉴에서만 됩니다 |
 | 4. 인스톨러 | Inno Setup 스크립트 (사용자 계정 설치, silent 지원, 실행 중 앱 종료, 자동 실행 등록, 제거 등록) | 관리자 권한이 없는 계정에서 설치와 제거가 됩니다 |
 | 5. 업데이트 | 버전 파싱·비교, W 경로 1시간 주기 검사, 업데이트 알림 표시, 업데이트 버튼으로 인스톨러 silent 실행 후 재실행 | 새 인스톨러를 W에 두면 알림만 표시되고, 업데이트 버튼을 눌렀을 때 갱신됩니다 |
-| 6. 릴리스 자동화 | `build-new-release.bat` 작성 | 명령 한 번으로 인스톨러가 W 드라이브와 GitHub Release에 등록됩니다 |
+| 6. 릴리스 자동화 | `build-new-release.bat` 작성 | 명령 한 번으로 인스톨러가 만들어지고 GitHub Release에 등록됩니다 |
 | 7. 현장 검증 | 폐쇄망 전달, 아티스트 장비 실사용, 피드백 반영 | 요청자 장비에서 작업표시줄 배치로 정상 동작합니다 |
 
 ### 트레이 우클릭 메뉴 (단계 3)

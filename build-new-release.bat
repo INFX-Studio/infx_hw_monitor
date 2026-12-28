@@ -1,16 +1,15 @@
 @echo off
 rem INFX HW Monitor release builder.
-rem   build-new-release.bat              release build, installer, W drive copy, GitHub Release
+rem   build-new-release.bat              release build, installer, GitHub Release
 rem   build-new-release.bat --no-github  same, but skips the GitHub Release
 rem The version comes from the commit count, so every change must be committed and pushed first.
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
-set "TOTAL_STEPS=6"
+set "TOTAL_STEPS=5"
 set "APP_EXE=%~dp0target\release\infx_hw_monitor.exe"
 set "ISS_FILE=%~dp0installer\infx_hw_monitor.iss"
 set "OUTPUT_DIR=%~dp0installer\output"
-set "W_RELEASE_DIR=W:\inhouse\infx_hw_monitor"
 set "ENABLE_GITHUB_RELEASE=1"
 set "VERSION="
 set "COMMITS="
@@ -82,16 +81,7 @@ if not exist "%SETUP_EXE%" (
 )
 certutil -hashfile "%SETUP_EXE%" SHA256
 
-call :Step 4 "Copy installer to W drive"
-echo [INFO] Target directory: %W_RELEASE_DIR%
-if not exist "%W_RELEASE_DIR%" (
-  call :Error "Missing W release directory: %W_RELEASE_DIR%"
-  goto fail
-)
-copy /Y "%SETUP_EXE%" "%W_RELEASE_DIR%\"
-if errorlevel 1 goto fail
-
-call :Step 5 "GitHub release"
+call :Step 4 "GitHub release"
 if "%ENABLE_GITHUB_RELEASE%"=="1" (
   echo [INFO] GitHub tag: %VERSION%
   gh release create "%VERSION%" "%SETUP_EXE%" --title "%VERSION%" --notes "INFX HW Monitor %VERSION%" --latest --target main
@@ -101,10 +91,10 @@ if "%ENABLE_GITHUB_RELEASE%"=="1" (
   echo [INFO] Skipping GitHub release ^(--no-github^).
 )
 
-call :Step 6 "Done"
+call :Step 5 "Done"
 echo Release build completed successfully.
 echo Version: %VERSION%
-echo W target: %W_RELEASE_DIR%\install_infx_hw_monitor_%VERSION%.exe
+echo Installer: %SETUP_EXE%
 exit /b 0
 
 :fail

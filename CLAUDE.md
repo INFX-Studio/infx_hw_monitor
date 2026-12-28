@@ -19,7 +19,7 @@ cargo test <테스트 이름 일부>                      # 테스트 하나만 
 target\release\infx_hw_monitor.exe --version       # v0.123 형식의 버전 출력
 target\release\infx_hw_monitor.exe --dump [--pdh]  # 오버레이 없이 수집 값을 1초마다 콘솔에 출력 (--pdh는 NVML을 쓰지 않음)
 target\release\infx_hw_monitor.exe --quit          # 실행 중인 프로그램을 끝내고 기다림 (인스톨러가 사용)
-build-new-release.bat [--no-github]                # release 빌드, 인스톨러, W 드라이브 복사, GitHub Release
+build-new-release.bat [--no-github]                # release 빌드, 인스톨러(installer\output), GitHub Release
 ```
 
 단계를 마칠 때마다 fmt, clippy, test를 모두 통과시킵니다.
@@ -30,6 +30,7 @@ build-new-release.bat [--no-github]                # release 빌드, 인스톨�
 - `Cargo.toml`의 `version`은 `0.0.0`으로 고정합니다. 메이저는 `build.rs`와 `src/version.rs`의 `MAJOR` 두 곳을 같이 바꿉니다.
 - `build-new-release.bat`는 커밋하지 않은 변경이 있거나 `main`이 `origin/main`과 다르면 중단합니다. GitHub Release는 public 게시이므로 사용자가 직접 지시했을 때만 실행하고, 그 외에는 `--no-github`로 확인합니다.
 - `.bat` 파일은 CRLF여야 실행됩니다(`.gitattributes`로 고정).
+- 이 개발환경의 W 드라이브에는 인스톨러를 두지 않습니다. `W:\inhouse\infx_hw_monitor`는 폐쇄망에서 쓰는 업데이트 경로입니다.
 
 ## 구조
 
@@ -48,7 +49,7 @@ build-new-release.bat [--no-github]                # release 빌드, 인스톨�
 
 - 주석, UI 문구, 문서는 한국어 존댓말로 씁니다. `unsafe` 블록에는 `// SAFETY:` 주석을 답니다.
 - 순수 로직(`version`, `updater`, `settings`, `threshold`, `overlay/layout`, `overlay/metrics`)은 TDD로 개발합니다. 수집 정확도, topmost, 트레이, 설치·업데이트 흐름은 실제 실행으로 확인합니다.
-- 방어·fallback 코드는 사용자 승인 후에만 넣습니다. 승인된 것은 수집 실패 시 오류 표시 후 계속, 설정 파일 손상 시 알리고 기본값 사용(`.json.bak` 보관), 화면 밖 위치는 기본 위치로 이동입니다.
+- 방어·fallback 코드는 사용자 승인 후에만 넣습니다. 승인된 것은 수집 실패 시 오류 표시 후 계속, 설정 파일 손상 시 알리고 기본값 사용(`.json.bak` 보관), 화면 밖 위치는 기본 위치로 이동, 설정 창 아이콘을 불러오지 못하면 시스템 기본 아이콘 사용, 설정 파일의 `size`가 잘못되면 그 항목만 지우고 알림입니다.
 - crate를 새로 쓰거나 버전을 올릴 때는 최신 문서를 먼저 확인합니다(`windows` 0.101, `tray-icon` 0.29와 재수출되는 `muda`, `nvml-wrapper` 0.13).
 
 ## 실행 확인 요령

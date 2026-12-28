@@ -19,7 +19,7 @@ Inno Setup 6과 `gh` CLI가 필요합니다. 모든 변경을 커밋하고 push�
 build-new-release.bat
 ```
 
-release 빌드, 인스톨러 생성, `W:\inhouse\infx_hw_monitor` 복사, GitHub Release 등록을 차례로 합니다. `--no-github`를 붙이면 GitHub Release 등록을 건너뜁니다.
+release 빌드, 인스톨러 생성(`installer\output`), GitHub Release 등록을 차례로 합니다. 폐쇄망의 `W:\inhouse\infx_hw_monitor`에는 인스톨러를 따로 전달해 둡니다. `--no-github`를 붙이면 GitHub Release 등록을 건너뜁니다.
 
 ## 설치와 업데이트
 
