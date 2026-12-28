@@ -19,6 +19,9 @@ const TOOLTIP: &str = "INFX HW Monitor";
 thread_local! {
     /// 오버레이 우클릭 메뉴가 떠 있는지 여부입니다.
     static MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 인스톨러를 이미 실행했는지 여부입니다. 메뉴 항목과 업데이트 확인 창 양쪽에서 시작할 수
+    /// 있으므로, 인스톨러가 두 번 실행되지 않도록 여기서 한 번만 허용합니다.
+    static UPDATE_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
 }
 
@@ -29,6 +32,7 @@ struct Tray {
     locked: CheckMenuItem,
     click_through: CheckMenuItem,
     settings: MenuItem,
+    check: MenuItem,
     quit: MenuItem,
     menu: Menu,
     /// 새 버전이 있을 때만 메뉴에 넣는 항목입니다.
@@ -37,8 +41,8 @@ struct Tray {
     update: Option<Update>,
 }
 
-/// 메뉴에서 업데이트 항목이 들어갈 자리입니다. 설정 바로 아래입니다.
-const UPDATE_ITEM_POSITION: usize = 5;
+/// 메뉴에서 업데이트 항목이 들어갈 자리입니다. 업데이트 확인 바로 아래입니다.
+const UPDATE_ITEM_POSITION: usize = 6;
 
 /// 메뉴에서 고른 동작입니다.
 enum Action {
@@ -46,6 +50,7 @@ enum Action {
     ToggleLocked,
     ToggleClickThrough,
     OpenSettings,
+    CheckUpdate,
     Update,
     Quit,
 }
@@ -63,6 +68,7 @@ pub fn create(settings: &Settings) -> Result<(), Box<dyn Error>> {
     let locked = CheckMenuItem::new("위치 잠금", true, settings.locked, None);
     let click_through = CheckMenuItem::new("클릭 통과", true, settings.click_through, None);
     let settings_item = MenuItem::new("설정...", true, None);
+    let check_item = MenuItem::new("업데이트 확인", true, None);
     let quit = MenuItem::new("종료", true, None);
 
     let menu = Menu::new();
@@ -72,6 +78,7 @@ pub fn create(settings: &Settings) -> Result<(), Box<dyn Error>> {
         &click_through,
         &PredefinedMenuItem::separator(),
         &settings_item,
+        &check_item,
         &PredefinedMenuItem::separator(),
         &quit,
     ])?;
@@ -92,6 +99,7 @@ pub fn create(settings: &Settings) -> Result<(), Box<dyn Error>> {
         locked,
         click_through,
         settings: settings_item,
+        check: check_item,
         quit,
         menu,
         update_item: MenuItem::new("업데이트", true, None),
@@ -157,18 +165,24 @@ pub fn set_update(update: Option<Update>) -> Result<(), Box<dyn Error>> {
 }
 
 /// 새 버전 인스톨러를 실행합니다. 인스톨러가 이 프로그램을 끝내고 파일을 바꾼 뒤 다시 실행합니다.
-fn start_update() {
+pub fn start_update() {
+    if UPDATE_STARTED.get() {
+        return;
+    }
     let Some(path) = TRAY.with_borrow(|tray| Some(tray.as_ref()?.update.as_ref()?.path.clone()))
     else {
         return;
     };
     match updater::launch(&path) {
         // 인스톨러가 두 번 실행되지 않도록 항목을 누를 수 없게 합니다.
-        Ok(()) => TRAY.with_borrow(|tray| {
-            if let Some(tray) = tray {
-                tray.update_item.set_enabled(false);
-            }
-        }),
+        Ok(()) => {
+            UPDATE_STARTED.set(true);
+            TRAY.with_borrow(|tray| {
+                if let Some(tray) = tray {
+                    tray.update_item.set_enabled(false);
+                }
+            });
+        }
         Err(e) => window::notify(
             &format!("업데이트를 시작하지 못했습니다.\n{}\n{e}", path.display()),
             MB_ICONERROR,
@@ -188,6 +202,8 @@ fn on_menu(event: MenuEvent) {
             Action::ToggleClickThrough
         } else if id == tray.settings.id() {
             Action::OpenSettings
+        } else if id == tray.check.id() {
+            Action::CheckUpdate
         } else if id == tray.update_item.id() {
             Action::Update
         } else if id == tray.quit.id() {
@@ -202,6 +218,7 @@ fn on_menu(event: MenuEvent) {
         Some(Action::ToggleLocked) => toggle(|s| s.locked = !s.locked),
         Some(Action::ToggleClickThrough) => toggle(|s| s.click_through = !s.click_through),
         Some(Action::OpenSettings) => settings_window::open(),
+        Some(Action::CheckUpdate) => window::check_update_now(),
         Some(Action::Update) => start_update(),
         Some(Action::Quit) => window::quit(),
         None => {}

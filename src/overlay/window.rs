@@ -21,14 +21,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_SIZENWSE, KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONERROR, MB_ICONWARNING, MB_OK,
-    MESSAGEBOX_STYLE, MessageBoxW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA,
-    UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IDC_SIZENWSE, IDYES, KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
+    PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
@@ -43,7 +43,7 @@ use crate::collector::{Collector, GpuMode};
 use crate::settings::{self, Settings};
 use crate::threshold::Level;
 use crate::tray;
-use crate::updater::{self, Update};
+use crate::updater::{self, CheckResult};
 use crate::version::Version;
 
 const APP_NAME: &str = "INFX HW Monitor";
@@ -67,7 +67,7 @@ thread_local! {
     /// WinEvent 콜백에서 쓰는 오버레이 창 핸들입니다.
     static OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
     /// 새 버전 확인 결과를 주고받는 통로입니다. 확인은 다른 스레드에서 하고 결과만 이 스레드에서 받습니다.
-    static UPDATE_CHANNEL: (Sender<Option<Update>>, Receiver<Option<Update>>) = channel();
+    static UPDATE_CHANNEL: (Sender<Checked>, Receiver<Checked>) = channel();
 }
 
 /// 마우스 드래그 상태입니다.
@@ -115,6 +115,20 @@ pub fn notify(text: &str, style: MESSAGEBOX_STYLE) {
             MB_OK | style,
         );
     }
+}
+
+/// 메시지 창으로 예/아니요를 묻습니다. 예를 고르면 `true`를 돌려줍니다.
+fn ask(text: &str) -> bool {
+    // SAFETY: 문자열은 호출 동안 유효합니다.
+    let choice = unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            &HSTRING::from(APP_NAME),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    choice == IDYES
 }
 
 /// 계속 실행할 수 없는 오류를 알리고 메시지 루프를 끝냅니다.
@@ -196,19 +210,31 @@ pub fn create(settings: Settings, settings_path: PathBuf) -> Result<(), Box<dyn 
     // 시작할 때 한 번, 그 뒤로는 주기적으로 새 버전을 확인합니다.
     // SAFETY: hwnd는 방금 만든 유효한 창입니다.
     unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, updater::CHECK_INTERVAL_MS, None) };
-    check_update();
+    check_update(false);
     Ok(())
+}
+
+/// 다른 스레드에서 끝낸 새 버전 확인 결과입니다.
+struct Checked {
+    result: CheckResult,
+    /// 사용자가 메뉴에서 직접 확인을 눌렀는지 여부입니다. 직접 눌렀을 때만 결과를 창으로 알립니다.
+    manual: bool,
+}
+
+/// 메뉴의 업데이트 확인을 눌렀을 때 호출합니다. 결과가 나오면 창으로 알립니다.
+pub fn check_update_now() {
+    check_update(true);
 }
 
 /// 새 버전이 있는지 확인합니다.
 /// 네트워크 드라이브가 늦게 응답해도 화면이 멈추지 않도록 다른 스레드에서 폴더를 읽고,
 /// 결과는 `WM_UPDATE_CHECKED` 메시지로 알립니다.
-fn check_update() {
+fn check_update(manual: bool) {
     let hwnd = OVERLAY_HWND.get();
     let sender = UPDATE_CHANNEL.with(|(sender, _)| sender.clone());
     std::thread::spawn(move || {
-        let update = updater::check(Path::new(updater::INSTALLER_DIR), Version::current());
-        if sender.send(update).is_ok() {
+        let result = updater::check(Path::new(updater::INSTALLER_DIR), Version::current());
+        if sender.send(Checked { result, manual }).is_ok() {
             // SAFETY: 창이 이미 없어졌으면 실패할 뿐이고, 프로그램이 끝나는 중이므로 결과는 버립니다.
             let _ = unsafe {
                 PostMessageW(
@@ -228,16 +254,41 @@ fn on_update_checked() {
     if tray::is_menu_open() {
         return;
     }
-    // 여러 번 확인한 결과가 쌓였으면 가장 마지막 결과를 씁니다.
-    let Some(update) = UPDATE_CHANNEL.with(|(_, receiver)| receiver.try_iter().last()) else {
+    // 여러 번 확인한 결과가 쌓였으면 가장 마지막 결과를 씁니다. 그중 하나라도 사용자가 직접
+    // 누른 확인이면 결과를 창으로 알립니다.
+    let checked: Vec<Checked> = UPDATE_CHANNEL.with(|(_, receiver)| receiver.try_iter().collect());
+    let manual = checked.iter().any(|checked| checked.manual);
+    let Some(Checked { result, .. }) = checked.into_iter().next_back() else {
         return;
     };
-    let available = update.is_some();
-    if let Err(e) = tray::set_update(update) {
+    let available = result.update.is_some();
+    if let Err(e) = tray::set_update(result.update.clone()) {
         fail(e.as_ref());
         return;
     }
     with(|overlay| overlay.set_update_available(available));
+
+    if !manual {
+        return;
+    }
+    // 여기서부터는 메시지 창을 띄우므로 오버레이와 트레이를 빌리지 않은 상태여야 합니다.
+    match (
+        &result.update,
+        updater::no_update_message(&result, Version::current()),
+    ) {
+        (Some(update), _) => {
+            let question = format!(
+                "새 버전 {}이(가) 있습니다. (현재 {})\n지금 업데이트하시겠습니까?",
+                update.version,
+                Version::current()
+            );
+            if ask(&question) {
+                tray::start_update();
+            }
+        }
+        (None, Some(message)) => notify(&message, MB_ICONINFORMATION),
+        (None, None) => {}
+    }
 }
 
 /// 오버레이 상태에 접근합니다. 오버레이가 없거나 이미 사용 중이면 `None`을 돌려줍니다.
@@ -666,7 +717,7 @@ extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == TIMER_UPDATE => {
-            check_update();
+            check_update(false);
             return LRESULT(0);
         }
         _ => {}

@@ -42,7 +42,7 @@ build-new-release.bat [--no-github]                # release 빌드, 인스톨�
 - **표시 파이프라인** (`src/overlay/`): `metrics.rs`(Snapshot → 표시 항목, 임계치 단계) → `layout.rs`(가로형·세로형·카드형 배치 계산, 순수 함수) → `render.rs`(Direct2D 소프트웨어 렌더 타깃으로 DIB에 그림) → `window.rs`(`UpdateLayeredWindow`로 표시). VRAM을 쓰지 않기 위해 하드웨어 렌더 타깃을 쓰지 않습니다. 손잡이로 하는 크기 조절은 글자 크기가 아니라 창 크기(`Settings::size`, 배율 100% 기준)를 바꾸고, `layout()`이 내용보다 큰 만큼을 여백으로 나눠 넣습니다. 항목 이름 색은 `render.rs`의 `label_color`가 이름 앞부분(CPU/RAM/GPU)으로 정합니다.
 - **topmost 유지**: 작업표시줄과 경쟁하므로 foreground 변경 WinEvent hook, 지연 타이머, 1초 tick에서 topmost를 다시 적용합니다. 오버레이는 포커스를 가져가지 않습니다(`WS_EX_NOACTIVATE`).
 - **아이콘**: `src/icon.rs`는 std만 쓰는 그림 함수이며, 트레이 아이콘과 `build.rs`(exe 아이콘용 `.ico` 생성, `include!`)가 함께 씁니다. exe의 매니페스트(comctl32 v6, PerMonitorV2)와 버전 리소스도 `build.rs`가 넣습니다.
-- **업데이트** (`src/updater.rs`): `W:\inhouse\infx_hw_monitor`의 `install_infx_hw_monitor_v*.exe` 파일명에서 최고 버전을 고릅니다. 폴더 읽기는 별도 스레드에서 하고 결과는 채널과 `WM_UPDATE_CHECKED` 메시지로 받습니다. 새 버전은 알리기만 하고(트레이 아이콘 배지, 메뉴 항목, 오버레이 배지), 메뉴의 업데이트를 눌렀을 때만 인스톨러를 silent로 실행합니다.
+- **업데이트** (`src/updater.rs`): `W:\inhouse\infx_hw_monitor`의 `install_infx_hw_monitor_v*.exe` 파일명에서 최고 버전을 고릅니다. 폴더 읽기는 별도 스레드에서 하고 결과는 채널과 `WM_UPDATE_CHECKED` 메시지로 받습니다. 새 버전은 알리기만 하고(트레이 아이콘 배지, 메뉴 항목, 오버레이 배지), 메뉴의 업데이트를 눌렀을 때만 인스톨러를 silent로 실행합니다. 메뉴의 `업데이트 확인`은 같은 확인을 바로 하고 결과를 메시지 창으로 알립니다(새 버전이 있으면 설치 여부를 묻습니다).
 - **인스톨러** (`installer/infx_hw_monitor.iss`): 사용자 계정 설치(UAC 없음)입니다. 닫기(`WM_CLOSE`)는 트레이로 숨기기만 하므로, 인스톨러는 설치된 exe의 `--quit`으로 실행 중인 프로그램을 끝내고, silent 설치가 끝나면 다시 실행합니다. 버전은 `ISCC /DAppVersion=... /DAppVersionNumeric=...`으로 넘깁니다.
 
 ## 규칙

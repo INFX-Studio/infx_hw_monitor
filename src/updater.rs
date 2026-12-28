@@ -52,9 +52,35 @@ pub fn find_latest(dir: &Path) -> Option<Update> {
         .max_by_key(|update| update.version)
 }
 
-/// 폴더에 `current`보다 높은 버전의 인스톨러가 있으면 그중 가장 높은 것을 돌려줍니다.
-pub fn check(dir: &Path, current: Version) -> Option<Update> {
-    find_latest(dir).filter(|update| update.version > current)
+/// 새 버전 확인 결과입니다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckResult {
+    /// 현재 버전보다 높은 인스톨러 중 가장 높은 것입니다. 없으면 `None`입니다.
+    pub update: Option<Update>,
+    /// 인스톨러 폴더를 읽을 수 있었는지 여부입니다. W 드라이브가 연결되지 않은 장비에서는 `false`입니다.
+    pub reachable: bool,
+}
+
+/// 폴더에 `current`보다 높은 버전의 인스톨러가 있는지 확인합니다.
+pub fn check(dir: &Path, current: Version) -> CheckResult {
+    CheckResult {
+        update: find_latest(dir).filter(|update| update.version > current),
+        reachable: std::fs::read_dir(dir).is_ok(),
+    }
+}
+
+/// 사용자가 직접 업데이트 확인을 눌렀을 때 보여 줄 안내 문구입니다.
+/// 새 버전이 있으면 `None`을 돌려주고, 그때는 설치 여부를 따로 묻습니다.
+pub fn no_update_message(result: &CheckResult, current: Version) -> Option<String> {
+    if result.update.is_some() {
+        None
+    } else if result.reachable {
+        Some(format!("최신 버전을 사용하고 있습니다. ({current})"))
+    } else {
+        Some(format!(
+            "업데이트 폴더에 연결할 수 없어 확인하지 못했습니다.\n{INSTALLER_DIR}"
+        ))
+    }
 }
 
 /// 인스톨러를 silent 모드로 실행합니다.
@@ -170,7 +196,9 @@ mod tests {
     fn 폴더가_없으면_건너뛴다() {
         let dir = TempDir::new("missing");
         assert_eq!(find_latest(&dir.0.join("없는_폴더")), None);
-        assert_eq!(check(&dir.0.join("없는_폴더"), version(0, 1)), None);
+        let result = check(&dir.0.join("없는_폴더"), version(0, 1));
+        assert_eq!(result.update, None);
+        assert!(!result.reachable);
     }
 
     #[test]
@@ -179,10 +207,40 @@ mod tests {
         dir.file("install_infx_hw_monitor_v0.130.exe");
 
         assert_eq!(
-            check(&dir.0, version(0, 129)).map(|update| update.version),
+            check(&dir.0, version(0, 129))
+                .update
+                .map(|update| update.version),
             Some(version(0, 130))
         );
-        assert_eq!(check(&dir.0, version(0, 130)), None);
-        assert_eq!(check(&dir.0, version(0, 131)), None);
+        assert_eq!(check(&dir.0, version(0, 130)).update, None);
+        assert_eq!(check(&dir.0, version(0, 131)).update, None);
+        assert!(check(&dir.0, version(0, 131)).reachable);
+    }
+
+    #[test]
+    fn 직접_확인했을_때_새_버전이_있으면_안내_문구_대신_설치를_묻는다() {
+        let dir = TempDir::new("manual_update");
+        dir.file("install_infx_hw_monitor_v0.130.exe");
+        let result = check(&dir.0, version(0, 129));
+        assert_eq!(no_update_message(&result, version(0, 129)), None);
+    }
+
+    #[test]
+    fn 직접_확인했을_때_새_버전이_없으면_최신이라고_알린다() {
+        let dir = TempDir::new("manual_latest");
+        dir.file("install_infx_hw_monitor_v0.130.exe");
+        let result = check(&dir.0, version(0, 130));
+        let message = no_update_message(&result, version(0, 130)).unwrap();
+        assert!(message.contains("최신 버전"), "{message}");
+        assert!(message.contains("v0.130"), "{message}");
+    }
+
+    #[test]
+    fn 직접_확인했을_때_폴더를_읽지_못하면_확인하지_못했다고_알린다() {
+        let dir = TempDir::new("manual_unreachable");
+        let result = check(&dir.0.join("없는_폴더"), version(0, 130));
+        let message = no_update_message(&result, version(0, 130)).unwrap();
+        assert!(message.contains("연결할 수 없어"), "{message}");
+        assert!(message.contains(INSTALLER_DIR), "{message}");
     }
 }
