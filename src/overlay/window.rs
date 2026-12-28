@@ -26,9 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA,
     UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
@@ -40,7 +40,7 @@ use super::layout::layout;
 use super::metrics::{Levels, Metric, Value};
 use super::render::{Decorations, Renderer};
 use crate::collector::{Collector, GpuMode};
-use crate::settings::{self, FONT_SIZE_MAX, FONT_SIZE_MIN, Settings};
+use crate::settings::{self, Settings};
 use crate::threshold::Level;
 use crate::tray;
 use crate::updater::{self, Update};
@@ -81,7 +81,6 @@ enum Drag {
     Resize {
         start_cursor: POINT,
         start_size: (i32, i32),
-        start_font: f32,
     },
 }
 
@@ -95,6 +94,8 @@ pub struct Overlay {
     settings_path: PathBuf,
     dpi: u32,
     size: (i32, i32),
+    /// 여백 없이 내용만 담을 때의 창 크기(픽셀)입니다.
+    natural_size: (f32, f32),
     /// 크기 조절 손잡이가 놓이는 영역의 오른쪽 아래 모서리(창 안 좌표)입니다.
     grip_corner: (i32, i32),
     drag: Drag,
@@ -181,6 +182,7 @@ pub fn create(settings: Settings, settings_path: PathBuf) -> Result<(), Box<dyn 
         settings_path,
         dpi,
         size: (0, 0),
+        natural_size: (0.0, 0.0),
         grip_corner: (0, 0),
         drag: Drag::None,
         placed: false,
@@ -222,6 +224,10 @@ fn check_update() {
 
 /// 새 버전 확인 결과를 트레이와 오버레이에 반영합니다.
 fn on_update_checked() {
+    // 우클릭 메뉴가 떠 있으면 결과를 통로에 둔 채 미루고, 메뉴가 닫힌 뒤에 반영합니다.
+    if tray::is_menu_open() {
+        return;
+    }
     // 여러 번 확인한 결과가 쌓였으면 가장 마지막 결과를 씁니다.
     let Some(update) = UPDATE_CHANNEL.with(|(_, receiver)| receiver.try_iter().last()) else {
         return;
@@ -308,14 +314,24 @@ impl Overlay {
         Ok(())
     }
 
-    /// 현재 값과 설정으로 창 내용을 다시 그립니다. 창 크기는 내용에 맞춰집니다.
+    /// 현재 값과 설정으로 창 내용을 다시 그립니다.
+    /// 창 크기는 내용에 맞추되, 사용자가 정한 크기가 더 크면 그 크기를 씁니다.
     fn render(&mut self) -> windows::core::Result<()> {
         let font_pixels = self.settings.font_size * self.dpi as f32 / 96.0;
         self.renderer
             .set_font(&self.settings.font_family, font_pixels)?;
+        let scale = self.dpi as f32 / 96.0;
+        let min_size = self
+            .settings
+            .size
+            .map_or((0.0, 0.0), |(w, h)| (w * scale, h * scale));
+        self.natural_size = self.renderer.with_measure(|measure| {
+            let natural = layout(self.settings.style, &self.metrics, measure, (0.0, 0.0));
+            (natural.width, natural.height)
+        });
         let layout = self
             .renderer
-            .with_measure(|measure| layout(self.settings.style, &self.metrics, measure));
+            .with_measure(|measure| layout(self.settings.style, &self.metrics, measure, min_size));
         let decorations = Decorations {
             grip: self.is_interactive(),
             update_badge: self.update_available,
@@ -463,7 +479,6 @@ impl Overlay {
             Drag::Resize {
                 start_cursor: cursor_position(),
                 start_size: self.size,
-                start_font: self.settings.font_size,
             }
         } else {
             Drag::Move { offset: client }
@@ -479,22 +494,13 @@ impl Overlay {
             Drag::Resize {
                 start_cursor,
                 start_size,
-                start_font,
             } => {
-                // 창 크기는 글자 크기에 비례하므로, 끌어당긴 비율만큼 글자 크기를 바꿉니다.
-                let ratio_x =
-                    (start_size.0 + cursor.x - start_cursor.x) as f32 / start_size.0 as f32;
-                let ratio_y =
-                    (start_size.1 + cursor.y - start_cursor.y) as f32 / start_size.1 as f32;
-                // 더 많이 끌어당긴 방향을 따릅니다. 납작한 가로형에서도 좌우로 끌어 조절할 수 있습니다.
-                let ratio = if (ratio_x - 1.0).abs() >= (ratio_y - 1.0).abs() {
-                    ratio_x
-                } else {
-                    ratio_y
-                };
-                let font = resized_font(start_font, ratio);
-                if font != self.settings.font_size {
-                    self.settings.font_size = font;
+                // 창의 오른쪽 아래 모서리가 커서를 그대로 따라갑니다. 글자 크기는 바뀌지 않고
+                // 내용보다 커진 만큼이 여백이 됩니다. 내용보다 작게는 줄어들지 않습니다.
+                let scale = self.dpi as f32 / 96.0;
+                let size = dragged_size(start_size, start_cursor, cursor, scale);
+                if self.settings.size != Some(size) {
+                    self.settings.size = Some(size);
                     self.render()?;
                 }
             }
@@ -502,14 +508,21 @@ impl Overlay {
         Ok(())
     }
 
-    /// 드래그를 끝내고 위치와 글자 크기를 저장합니다.
+    /// 드래그를 끝내고 위치와 창 크기를 저장합니다.
     fn end_drag(&mut self) {
         if matches!(self.drag, Drag::None) {
             return;
         }
+        let resized = matches!(self.drag, Drag::Resize { .. });
         self.drag = Drag::None;
         // SAFETY: 이 스레드가 가진 캡처를 놓습니다.
         let _ = unsafe { ReleaseCapture() };
+
+        if resized {
+            // 내용 크기까지 줄였으면 정한 크기를 지워, 다시 내용에 맞춰지게 합니다.
+            let scale = self.dpi as f32 / 96.0;
+            self.settings.size = fitted_size(self.settings.size, self.natural_size, scale);
+        }
 
         let mut rect = RECT::default();
         // SAFETY: hwnd는 유효한 창이고 rect는 유효한 출력 포인터입니다.
@@ -560,9 +573,23 @@ pub fn quit() {
     let _ = unsafe { DestroyWindow(hwnd) };
 }
 
-/// 끌어당긴 비율에 맞는 글자 크기를 구합니다. 0.5 단위로 맞추고 허용 범위로 자릅니다.
-fn resized_font(start_font: f32, ratio: f32) -> f32 {
-    ((start_font * ratio * 2.0).round() / 2.0).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
+/// 손잡이를 끌었을 때의 창 크기(배율 100% 기준)를 구합니다.
+/// 커서가 움직인 만큼 그대로 커지거나 작아지므로 창의 오른쪽 아래 모서리가 커서를 따라갑니다.
+fn dragged_size(
+    start_size: (i32, i32),
+    start_cursor: POINT,
+    cursor: POINT,
+    scale: f32,
+) -> (f32, f32) {
+    (
+        (start_size.0 + cursor.x - start_cursor.x).max(1) as f32 / scale,
+        (start_size.1 + cursor.y - start_cursor.y).max(1) as f32 / scale,
+    )
+}
+
+/// 사용자가 정한 창 크기(배율 100% 기준)가 내용 크기(픽셀)보다 큰 방향이 없으면 `None`을 돌려줍니다.
+fn fitted_size(size: Option<(f32, f32)>, natural: (f32, f32), scale: f32) -> Option<(f32, f32)> {
+    size.filter(|&(w, h)| w * scale > natural.0 || h * scale > natural.1)
 }
 
 fn cursor_position() -> POINT {
@@ -627,6 +654,14 @@ extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_UPDATE_CHECKED => {
+            on_update_checked();
+            return LRESULT(0);
+        }
+        // 오버레이를 우클릭하면 트레이와 같은 메뉴를 엽니다.
+        // 메뉴가 떠 있는 동안에도 수집과 그리기가 이어지도록 오버레이 상태를 빌리지 않고 엽니다.
+        WM_RBUTTONUP => {
+            tray::show_menu(hwnd);
+            // 메뉴가 떠 있는 동안 미뤄 둔 새 버전 확인 결과를 반영합니다.
             on_update_checked();
             return LRESULT(0);
         }
@@ -708,23 +743,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 끌어당긴_비율만큼_글자_크기를_바꾼다() {
-        assert_eq!(resized_font(13.0, 1.0), 13.0);
-        assert_eq!(resized_font(13.0, 2.0), 26.0);
-        assert_eq!(resized_font(20.0, 0.5), 10.0);
+    fn 손잡이를_끈_만큼_창_크기가_바뀐다() {
+        let at = |x, y| POINT { x, y };
+        assert_eq!(
+            dragged_size((500, 40), at(1000, 800), at(1173, 841), 1.0),
+            (673.0, 81.0)
+        );
+        assert_eq!(
+            dragged_size((500, 40), at(1000, 800), at(900, 790), 1.0),
+            (400.0, 30.0)
+        );
+        // 배율 150%에서는 픽셀을 배율 100% 기준 값으로 바꿔 저장합니다.
+        assert_eq!(
+            dragged_size((600, 60), at(0, 0), at(150, 30), 1.5),
+            (500.0, 60.0)
+        );
+        // 창 밖으로 끌어도 0 이하가 되지 않습니다.
+        assert_eq!(
+            dragged_size((500, 40), at(1000, 800), at(0, 0), 1.0),
+            (1.0, 1.0)
+        );
     }
 
     #[test]
-    fn 글자_크기는_반_단위로_맞춘다() {
-        assert_eq!(resized_font(13.0, 1.1), 14.5);
-        assert_eq!(resized_font(13.0, 1.01), 13.0);
+    fn 내용보다_큰_방향이_있으면_정한_크기를_유지한다() {
+        let natural = (300.0, 40.0);
+        assert_eq!(
+            fitted_size(Some((400.0, 30.0)), natural, 1.0),
+            Some((400.0, 30.0))
+        );
+        assert_eq!(
+            fitted_size(Some((100.0, 60.0)), natural, 1.0),
+            Some((100.0, 60.0))
+        );
     }
 
     #[test]
-    fn 글자_크기는_허용_범위를_벗어나지_않는다() {
-        assert_eq!(resized_font(13.0, 0.01), FONT_SIZE_MIN);
-        assert_eq!(resized_font(13.0, 100.0), FONT_SIZE_MAX);
-        assert_eq!(resized_font(13.0, -3.0), FONT_SIZE_MIN);
+    fn 내용_크기_이하로_줄이면_정한_크기를_지운다() {
+        let natural = (300.0, 40.0);
+        assert_eq!(fitted_size(Some((300.0, 40.0)), natural, 1.0), None);
+        assert_eq!(fitted_size(Some((10.0, 10.0)), natural, 1.0), None);
+        assert_eq!(fitted_size(None, natural, 1.0), None);
+    }
+
+    #[test]
+    fn 정한_크기는_배율을_곱해_내용_크기와_비교한다() {
+        // 배율 150%에서 250은 375픽셀이므로 내용(300픽셀)보다 큽니다.
+        assert_eq!(
+            fitted_size(Some((250.0, 10.0)), (300.0, 40.0), 1.5),
+            Some((250.0, 10.0))
+        );
+        assert_eq!(fitted_size(Some((250.0, 10.0)), (300.0, 40.0), 1.0), None);
     }
 
     #[test]

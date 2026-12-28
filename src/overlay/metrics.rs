@@ -16,7 +16,7 @@ pub struct Value {
     pub bar: Option<f32>,
 }
 
-/// 표시 항목 하나입니다. 예: CPU, MEM, GPU
+/// 표시 항목 하나입니다. 예: CPU, RAM, GPU
 #[derive(Debug, Clone, PartialEq)]
 pub struct Metric {
     pub label: String,
@@ -53,7 +53,7 @@ impl Levels {
                 ],
             },
             Metric {
-                label: "MEM".into(),
+                label: "RAM".into(),
                 values: vec![percent(snapshot.mem_percent, self.memory)],
             },
         ];
@@ -148,7 +148,7 @@ mod tests {
         let metrics = Levels::default().metrics(&s, &Thresholds::default());
 
         let labels: Vec<_> = metrics.iter().map(|m| m.label.as_str()).collect();
-        assert_eq!(labels, ["CPU", "MEM", "GPU"]);
+        assert_eq!(labels, ["CPU", "RAM", "GPU"]);
         assert_eq!(texts(&metrics[0]), ["23%", "4.72GHz"]);
         assert_eq!(texts(&metrics[1]), ["80%"]);
         assert_eq!(texts(&metrics[2]), ["12%", "3.0/8.0GB"]);

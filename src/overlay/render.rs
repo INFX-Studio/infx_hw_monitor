@@ -44,6 +44,20 @@ const BAR_NORMAL: D2D1_COLOR_F = rgba(0.42, 0.74, 1.0, 1.0);
 const GRIP: D2D1_COLOR_F = rgba(1.0, 1.0, 1.0, 0.35);
 const BADGE: D2D1_COLOR_F = rgba(0.30, 0.85, 0.45, 1.0);
 
+/// 항목 이름의 글자색입니다. 항목을 한눈에 구분하도록 종류마다 다른 색을 씁니다.
+/// 주의(노란색)·위험(빨간색)과 헷갈리지 않는 색으로 골랐습니다.
+fn label_color(label: &str) -> D2D1_COLOR_F {
+    if label.starts_with("CPU") {
+        rgba(0.38, 0.72, 1.0, 1.0) // 하늘색
+    } else if label.starts_with("RAM") {
+        rgba(0.74, 0.58, 1.0, 1.0) // 보라색
+    } else if label.starts_with("GPU") {
+        rgba(0.46, 0.85, 0.52, 1.0) // 초록색
+    } else {
+        LABEL
+    }
+}
+
 /// 값의 글자색입니다. 정상은 흰색, 주의는 노란색, 위험은 빨간색입니다.
 fn level_color(level: Level) -> D2D1_COLOR_F {
     match level {
@@ -389,7 +403,9 @@ impl Renderer {
                 match item {
                     Item::Panel { rect } => background(rect),
                     Item::Separator { rect } => fill(d2d_rect(rect), 0.0, SEPARATOR),
-                    Item::Label { rect, text: label } => text(rect, label, &font.left, LABEL),
+                    Item::Label { rect, text: label } => {
+                        text(rect, label, &font.left, label_color(label))
+                    }
                     Item::Value {
                         rect,
                         text: value,

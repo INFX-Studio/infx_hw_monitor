@@ -3,8 +3,9 @@
 use std::cell::RefCell;
 use std::error::Error;
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, MB_ICONERROR, SM_CXSMICON};
 
 use crate::icon;
@@ -16,6 +17,8 @@ use crate::updater::{self, Update};
 const TOOLTIP: &str = "INFX HW Monitor";
 
 thread_local! {
+    /// 오버레이 우클릭 메뉴가 떠 있는지 여부입니다.
+    static MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
 }
 
@@ -106,6 +109,26 @@ pub fn sync(settings: &Settings) {
             tray.click_through.set_checked(settings.click_through);
         }
     });
+}
+
+/// 트레이 우클릭 메뉴와 같은 메뉴를 커서 위치에 엽니다. 오버레이를 우클릭했을 때 씁니다.
+/// 고른 항목은 트레이 메뉴와 같은 경로(`on_menu`)로 처리됩니다.
+pub fn show_menu(hwnd: HWND) {
+    // 메뉴가 떠 있는 동안에도 다른 메시지가 처리되므로 TRAY를 빌린 채로 열지 않습니다.
+    let Some(menu) = TRAY.with_borrow(|tray| tray.as_ref().map(|tray| tray.menu.clone())) else {
+        return;
+    };
+    // 메뉴가 떠 있는 동안에는 메뉴 라이브러리가 메뉴를 빌리고 있어 항목을 넣거나 뺄 수 없습니다.
+    // 그동안 도착한 새 버전 확인 결과는 호출한 쪽이 메뉴가 닫힌 뒤에 반영합니다.
+    MENU_OPEN.set(true);
+    // SAFETY: hwnd는 유효한 오버레이 창입니다.
+    unsafe { menu.show_context_menu_for_hwnd(hwnd.0 as isize, None) };
+    MENU_OPEN.set(false);
+}
+
+/// `show_menu`로 연 메뉴가 떠 있는지 여부입니다. 떠 있는 동안에는 `set_update`를 부르면 안 됩니다.
+pub fn is_menu_open() -> bool {
+    MENU_OPEN.get()
 }
 
 /// 새 버전 확인 결과를 트레이에 반영합니다.

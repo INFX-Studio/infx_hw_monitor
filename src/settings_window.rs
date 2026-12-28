@@ -10,8 +10,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, TBM_SETPOS,
-    TBM_SETRANGE, TBS_HORZ, TBS_NOTICKS, TRACKBAR_CLASSW, UDM_SETRANGE32, UDS_ALIGNRIGHT,
-    UDS_ARROWKEYS, UDS_AUTOBUDDY, UDS_SETBUDDYINT, UPDOWN_CLASSW,
+    TBM_SETRANGE, TBS_HORZ, TBS_NOTICKS, TOOLTIPS_CLASSW, TRACKBAR_CLASSW, TTDT_AUTOPOP,
+    TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETDELAYTIME, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP,
+    TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32, UDS_ALIGNRIGHT, UDS_ARROWKEYS, UDS_AUTOBUDDY,
+    UDS_SETBUDDYINT, UPDOWN_CLASSW,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi,
@@ -26,7 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, HICON, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SYSTEM_METRICS_INDEX, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::overlay::layout::Style;
 use crate::overlay::{render, window};
@@ -35,6 +41,10 @@ use crate::threshold::{Threshold, Thresholds};
 
 /// `TBM_GETPOS`는 `WM_USER`와 같은 값입니다.
 const TBM_GETPOS: u32 = 0x0400;
+/// build.rs(winresource)가 exe에 넣는 프로그램 아이콘의 리소스 ID입니다.
+const ICON_RESOURCE_ID: usize = 1;
+/// STATIC 컨트롤이 마우스 입력을 받게 하는 스타일입니다.
+const SS_NOTIFY: u32 = 0x0100;
 
 // 컨트롤 ID
 const ID_STYLE: i32 = 100;
@@ -44,6 +54,16 @@ const ID_FONT_SIZE: i32 = 103;
 const ID_FONT_SIZE_VALUE: i32 = 104;
 const ID_FONT_FAMILY: i32 = 105;
 const ID_ERROR: i32 = 106;
+// 이름표 ID입니다. 툴팁을 붙이려면 이름표도 ID로 찾을 수 있어야 합니다.
+const ID_LABEL_STYLE: i32 = 300;
+const ID_LABEL_OPACITY: i32 = 301;
+const ID_LABEL_FONT_SIZE: i32 = 302;
+const ID_LABEL_FONT_FAMILY: i32 = 303;
+const ID_LABEL_THRESHOLDS: i32 = 304;
+const ID_LABEL_WARNING: i32 = 305;
+const ID_LABEL_DANGER: i32 = 306;
+/// 임계치 항목 이름표의 첫 ID입니다.
+const ID_LABEL_THRESHOLD_FIRST: i32 = 310;
 /// 임계치 입력 칸의 첫 ID입니다. 항목 순서대로 (주의, 위험) 쌍이 이어집니다.
 const ID_THRESHOLD_FIRST: i32 = 200;
 const THRESHOLD_COUNT: usize = 8;
@@ -53,13 +73,111 @@ const STYLES: [(Style, &str); 3] = [
     (Style::Vertical, "세로형"),
     (Style::Card, "카드형"),
 ];
-const THRESHOLD_LABELS: [&str; 4] = [
-    "CPU 사용률",
-    "메모리 사용률",
-    "GPU 사용률",
-    "전용 GPU 메모리",
-];
+const THRESHOLD_LABELS: [&str; 4] = ["CPU 사용률", "RAM 사용률", "GPU 사용률", "전용 GPU 메모리"];
 const THRESHOLD_ERROR: &str = "주의 기준값은 위험 기준값보다 작아야 하고, 0~100 사이여야 합니다.";
+
+const TIP_STYLE: &str = concat!(
+    "표시 스타일\n\n",
+    "• 가로형 :  모든 항목을 한 줄에 표시\n",
+    "     작업표시줄 위에 두기 좋은 형태\n",
+    "• 세로형 :  항목을 한 줄에 하나씩 표시\n",
+    "• 카드형 :  항목마다 카드로 나누고 사용률 막대를 함께 표시\n\n",
+    "• 선택 즉시 오버레이에 반영",
+);
+
+const TIP_OPACITY: &str = concat!(
+    "투명도\n\n",
+    "• 오버레이 전체(배경 + 글자)의 불투명도\n",
+    "• 범위 :  20% ~ 100%\n",
+    "• 값이 낮을수록 뒤 화면이 더 많이 비침\n",
+    "• 100% :  전혀 비치지 않음\n\n",
+    "• 조절 즉시 오버레이에 반영",
+);
+
+const TIP_FONT_SIZE: &str = concat!(
+    "글자 크기\n\n",
+    "• 오버레이에 표시되는 글자의 크기\n",
+    "• 범위 :  8 ~ 48,  0.5 단위\n",
+    "• 글자가 커지면 창의 최소 크기도 함께 커짐\n\n",
+    "• 여백은 글자 크기와 별개\n",
+    "     오버레이 오른쪽 아래 손잡이를 끌어 조절",
+);
+
+const TIP_FONT_FAMILY: &str = concat!(
+    "글꼴\n\n",
+    "• 오버레이에 사용할 글꼴\n",
+    "• 이 PC에 설치된 글꼴 중에서 선택\n\n",
+    "• 숫자 폭이 일정한 글꼴 권장\n",
+    "     값이 바뀔 때 글자 위치의 흔들림 감소",
+);
+
+const TIP_THRESHOLDS: &str = concat!(
+    "임계치 기준값\n\n",
+    "• 사용률에 따라 값과 막대의 색을 바꾸는 기준\n",
+    "• 주의 기준값 미만 :  값은 흰색, 막대는 하늘색 (정상)\n",
+    "• 주의 기준값 이상 :  노란색\n",
+    "• 위험 기준값 이상 :  빨간색\n\n",
+    "• 입력 조건 :  0 ~ 100 사이의 정수,  주의 < 위험\n",
+    "• 조건에 맞지 않는 값은 반영하지 않고 안내 문구 표시\n\n",
+    "• 색이 깜빡이지 않도록, 기준값보다 2%p 아래로\n",
+    "     내려가야 이전 단계의 색으로 복귀",
+);
+
+const TIP_WARNING: &str = concat!(
+    "주의 기준값\n\n",
+    "• 사용률이 이 값 이상이면 노란색으로 표시\n",
+    "• 위험 기준값보다 작은 값만 입력 가능\n",
+    "• 기본값 :  70",
+);
+
+const TIP_DANGER: &str = concat!(
+    "위험 기준값\n\n",
+    "• 사용률이 이 값 이상이면 빨간색으로 표시\n",
+    "• 주의 기준값보다 큰 값만 입력 가능\n",
+    "• 기본값 :  90",
+);
+
+/// 임계치 항목별 설명입니다. `THRESHOLD_LABELS`와 같은 순서입니다.
+const TIP_THRESHOLD_ROWS: [&str; 4] = [
+    concat!(
+        "CPU 사용률 기준값\n\n",
+        "• 대상 :  CPU 전체 사용률\n",
+        "     작업 관리자의 CPU 사용률과 같은 기준\n",
+        "• 왼쪽 칸 :  주의 (노란색),  오른쪽 칸 :  위험 (빨간색)\n",
+        "• CPU 속도(GHz) 표시에는 적용하지 않음",
+    ),
+    concat!(
+        "RAM 사용률 기준값\n\n",
+        "• 대상 :  물리 메모리(RAM) 사용률\n",
+        "     사용 중인 메모리 ÷ 설치된 전체 메모리\n",
+        "• 왼쪽 칸 :  주의 (노란색),  오른쪽 칸 :  위험 (빨간색)",
+    ),
+    concat!(
+        "GPU 사용률 기준값\n\n",
+        "• 대상 :  GPU 사용률\n",
+        "• GPU가 여러 개면 모든 GPU에 같은 기준 적용\n",
+        "• 왼쪽 칸 :  주의 (노란색),  오른쪽 칸 :  위험 (빨간색)\n",
+        "• 사용률을 읽지 못해 '--'로 표시될 때는 색 변경 없음",
+    ),
+    concat!(
+        "전용 GPU 메모리 기준값\n\n",
+        "• 대상 :  전용 GPU 메모리(VRAM) 사용률\n",
+        "     사용 중인 VRAM ÷ GPU의 전체 VRAM\n",
+        "• GPU가 여러 개면 모든 GPU에 같은 기준 적용\n",
+        "• 왼쪽 칸 :  주의 (노란색),  오른쪽 칸 :  위험 (빨간색)",
+    ),
+];
+
+const TIP_CLOSE: &str = concat!(
+    "닫기\n\n",
+    "• 설정 창 닫기\n",
+    "• 바꾼 값은 바꾸는 즉시 저장되므로 따로 저장할 필요 없음",
+);
+
+/// 툴팁의 최대 너비(96 DPI 기준)입니다. 이 값을 정해야 줄바꿈이 적용됩니다.
+const TIP_MAX_WIDTH: i32 = 420;
+/// 툴팁이 떠 있는 시간(밀리초)입니다. 긴 설명을 읽을 수 있도록 시스템 최댓값에 가깝게 둡니다.
+const TIP_SHOW_MS: isize = 30_000;
 
 /// 창 내부 크기(96 DPI 기준)입니다.
 const CLIENT_WIDTH: i32 = 372;
@@ -124,6 +242,9 @@ fn create() -> windows::core::Result<()> {
             hInstance: instance,
             lpszClassName: class_name,
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            // 트레이 아이콘과 같은 그림인 exe 아이콘을 씁니다.
+            hIcon: app_icon(instance, SM_CXICON, SM_CYICON),
+            hIconSm: app_icon(instance, SM_CXSMICON, SM_CYSMICON),
             ..Default::default()
         });
 
@@ -165,6 +286,28 @@ fn create() -> windows::core::Result<()> {
     Ok(())
 }
 
+/// exe에 들어 있는 프로그램 아이콘을 불러옵니다. 트레이 아이콘과 같은 그림입니다.
+/// 불러오지 못하면 빈 핸들을 돌려주고, 창에는 시스템 기본 아이콘이 쓰입니다.
+unsafe fn app_icon(
+    instance: HINSTANCE,
+    width: SYSTEM_METRICS_INDEX,
+    height: SYSTEM_METRICS_INDEX,
+) -> HICON {
+    // SAFETY: build.rs가 넣은 아이콘 리소스(ID 1)를 불러옵니다. LR_SHARED라 따로 지우지 않습니다.
+    unsafe {
+        LoadImageW(
+            Some(instance),
+            PCWSTR(std::ptr::without_provenance(ICON_RESOURCE_ID)),
+            IMAGE_ICON,
+            GetSystemMetrics(width),
+            GetSystemMetrics(height),
+            LR_SHARED,
+        )
+    }
+    .map(|handle| HICON(handle.0))
+    .unwrap_or_default()
+}
+
 /// 자식 컨트롤을 만듭니다. 좌표는 96 DPI 기준이며 창의 DPI에 맞춰 늘립니다.
 unsafe fn create_controls(hwnd: HWND, instance: HINSTANCE) -> windows::core::Result<()> {
     // SAFETY: 호출자가 hwnd와 instance가 유효함을 보장합니다.
@@ -204,12 +347,14 @@ unsafe fn create_controls(hwnd: HWND, instance: HINSTANCE) -> windows::core::Res
             Ok(control)
         };
         let none = WINDOW_EX_STYLE::default();
-        let label = |text: &str, rect| child(w!("STATIC"), text, 0, none, rect, -1);
+        // 이름표에도 툴팁이 뜨도록 마우스 입력을 받게 합니다(SS_NOTIFY).
+        let label =
+            |text: &str, rect, id: i32| child(w!("STATIC"), text, SS_NOTIFY, none, rect, id);
         let combo_style = WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
         let slider_style = WS_TABSTOP.0 | TBS_HORZ | TBS_NOTICKS;
 
         // 표시 스타일
-        label("표시 스타일", (16, 20, 110, 20))?;
+        label("표시 스타일", (16, 20, 110, 20), ID_LABEL_STYLE)?;
         let style = child(
             w!("COMBOBOX"),
             "",
@@ -223,7 +368,7 @@ unsafe fn create_controls(hwnd: HWND, instance: HINSTANCE) -> windows::core::Res
         }
 
         // 투명도
-        label("투명도", (16, 56, 110, 20))?;
+        label("투명도", (16, 56, 110, 20), ID_LABEL_OPACITY)?;
         let opacity = child(
             TRACKBAR_CLASSW,
             "",
@@ -236,14 +381,14 @@ unsafe fn create_controls(hwnd: HWND, instance: HINSTANCE) -> windows::core::Res
         child(
             w!("STATIC"),
             "",
-            0,
+            SS_NOTIFY,
             none,
             (310, 56, 46, 20),
             ID_OPACITY_VALUE,
         )?;
 
         // 글자 크기: 슬라이더 한 칸이 0.5입니다.
-        label("글자 크기", (16, 92, 110, 20))?;
+        label("글자 크기", (16, 92, 110, 20), ID_LABEL_FONT_SIZE)?;
         let font_size = child(
             TRACKBAR_CLASSW,
             "",
@@ -260,14 +405,14 @@ unsafe fn create_controls(hwnd: HWND, instance: HINSTANCE) -> windows::core::Res
         child(
             w!("STATIC"),
             "",
-            0,
+            SS_NOTIFY,
             none,
             (310, 92, 46, 20),
             ID_FONT_SIZE_VALUE,
         )?;
 
         // 글꼴
-        label("글꼴", (16, 128, 110, 20))?;
+        label("글꼴", (16, 128, 110, 20), ID_LABEL_FONT_FAMILY)?;
         let family = child(
             w!("COMBOBOX"),
             "",
@@ -281,12 +426,16 @@ unsafe fn create_controls(hwnd: HWND, instance: HINSTANCE) -> windows::core::Res
         }
 
         // 임계치 기준값
-        label("임계치 기준값 (%)", (16, 170, 120, 20))?;
-        label("주의", (150, 170, 60, 20))?;
-        label("위험", (262, 170, 60, 20))?;
+        label("임계치 기준값 (%)", (16, 170, 120, 20), ID_LABEL_THRESHOLDS)?;
+        label("주의", (150, 170, 60, 20), ID_LABEL_WARNING)?;
+        label("위험", (262, 170, 60, 20), ID_LABEL_DANGER)?;
         for (row, name) in THRESHOLD_LABELS.iter().enumerate() {
             let y = 196 + row as i32 * 32;
-            label(name, (16, y + 4, 120, 20))?;
+            label(
+                name,
+                (16, y + 4, 120, 20),
+                ID_LABEL_THRESHOLD_FIRST + row as i32,
+            )?;
             for column in 0..2 {
                 let id = ID_THRESHOLD_FIRST + (row * 2 + column) as i32;
                 let x = 150 + column as i32 * 112;
@@ -320,6 +469,88 @@ unsafe fn create_controls(hwnd: HWND, instance: HINSTANCE) -> windows::core::Res
             (268, 352, 88, 28),
             IDCANCEL.0,
         )?;
+
+        add_tooltips(hwnd, instance, scale(TIP_MAX_WIDTH))?;
+    }
+    Ok(())
+}
+
+/// 각 항목에 설명 툴팁을 붙입니다. 이름표와 그 값을 바꾸는 컨트롤에 같은 설명이 뜹니다.
+unsafe fn add_tooltips(
+    hwnd: HWND,
+    instance: HINSTANCE,
+    max_width: i32,
+) -> windows::core::Result<()> {
+    let mut tips: Vec<(i32, &str)> = vec![
+        (ID_LABEL_STYLE, TIP_STYLE),
+        (ID_STYLE, TIP_STYLE),
+        (ID_LABEL_OPACITY, TIP_OPACITY),
+        (ID_OPACITY, TIP_OPACITY),
+        (ID_OPACITY_VALUE, TIP_OPACITY),
+        (ID_LABEL_FONT_SIZE, TIP_FONT_SIZE),
+        (ID_FONT_SIZE, TIP_FONT_SIZE),
+        (ID_FONT_SIZE_VALUE, TIP_FONT_SIZE),
+        (ID_LABEL_FONT_FAMILY, TIP_FONT_FAMILY),
+        (ID_FONT_FAMILY, TIP_FONT_FAMILY),
+        (ID_LABEL_THRESHOLDS, TIP_THRESHOLDS),
+        (ID_LABEL_WARNING, TIP_WARNING),
+        (ID_LABEL_DANGER, TIP_DANGER),
+        (IDCANCEL.0, TIP_CLOSE),
+    ];
+    for (row, tip) in TIP_THRESHOLD_ROWS.iter().enumerate() {
+        let row = row as i32;
+        tips.push((ID_LABEL_THRESHOLD_FIRST + row, tip));
+        tips.push((ID_THRESHOLD_FIRST + row * 2, tip));
+        tips.push((ID_THRESHOLD_FIRST + row * 2 + 1, tip));
+    }
+
+    // SAFETY: 호출자가 hwnd와 instance가 유효함을 보장합니다. 툴팁 창은 설정 창이 소유하므로
+    // 설정 창과 함께 없어집니다. 툴팁은 받은 문자열을 복사해 두므로 호출 뒤에 버려도 됩니다.
+    unsafe {
+        let tooltip = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            None,
+            WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(hwnd),
+            None,
+            Some(instance),
+            None,
+        )?;
+        SendMessageW(
+            tooltip,
+            TTM_SETMAXTIPWIDTH,
+            Some(WPARAM(0)),
+            Some(LPARAM(max_width as isize)),
+        );
+        SendMessageW(
+            tooltip,
+            TTM_SETDELAYTIME,
+            Some(WPARAM(TTDT_AUTOPOP as usize)),
+            Some(LPARAM(TIP_SHOW_MS)),
+        );
+        for (id, tip) in tips {
+            let mut text: Vec<u16> = tip.encode_utf16().chain([0]).collect();
+            let tool = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                // 컨트롤 창 자체를 대상으로 하고, 마우스 메시지는 툴팁이 직접 가로채 받습니다.
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd,
+                uId: control(hwnd, id).0 as usize,
+                lpszText: PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                tooltip,
+                TTM_ADDTOOLW,
+                Some(WPARAM(0)),
+                Some(LPARAM((&raw const tool) as isize)),
+            );
+        }
     }
     Ok(())
 }
@@ -493,7 +724,7 @@ fn parse_thresholds(texts: &[String; THRESHOLD_COUNT]) -> Option<Thresholds> {
 }
 
 /// 값이 바뀐 컨트롤 하나를 읽어 설정에 반영합니다.
-/// 다른 항목은 건드리지 않으므로, 설정 창이 열린 동안 오버레이에서 바꾼 값(글자 크기 등)을 덮어쓰지 않습니다.
+/// 다른 항목은 건드리지 않으므로, 설정 창이 열린 동안 다른 경로(트레이 메뉴 등)로 바뀐 값을 덮어쓰지 않습니다.
 fn apply(hwnd: HWND, id: i32) {
     if LOADING.get() {
         return;
@@ -571,7 +802,7 @@ extern "system" fn window_proc(
             apply(hwnd, unsafe { GetDlgCtrlID(HWND(lparam.0 as *mut _)) });
             LRESULT(0)
         }
-        // 오버레이에서 크기를 바꿨을 수 있으므로 창이 활성화될 때 값을 다시 채웁니다.
+        // 다른 경로로 설정이 바뀌었을 수 있으므로 창이 활성화될 때 값을 다시 채웁니다.
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE => {
             if !INVALID.get() {
                 load_controls(hwnd);

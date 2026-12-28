@@ -27,6 +27,9 @@ pub struct Settings {
     pub thresholds: Thresholds,
     /// 오버레이 왼쪽 위 모서리의 화면 좌표입니다. 한 번도 옮기지 않았으면 `None`입니다.
     pub position: Option<(i32, i32)>,
+    /// 사용자가 손잡이로 정한 창 크기입니다. 배율 100% 기준 값이고, 내용보다 큰 만큼이 여백이 됩니다.
+    /// 정하지 않았으면 `None`이고 창은 내용 크기에 맞춰집니다.
+    pub size: Option<(f32, f32)>,
     pub visible: bool,
     /// 위치 잠금: 드래그로 옮기거나 크기를 바꿀 수 없습니다.
     pub locked: bool,
@@ -43,6 +46,7 @@ impl Default for Settings {
             font_family: "Segoe UI".into(),
             thresholds: Thresholds::default(),
             position: None,
+            size: None,
             visible: true,
             locked: false,
             click_through: false,
@@ -67,6 +71,13 @@ impl Settings {
         if self.font_family.trim().is_empty() {
             self.font_family = default.font_family;
             reset.push("글꼴");
+        }
+        if self
+            .size
+            .is_some_and(|(w, h)| !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0))
+        {
+            self.size = None;
+            reset.push("창 크기");
         }
         if !self.thresholds.is_valid() {
             self.thresholds = default.thresholds;

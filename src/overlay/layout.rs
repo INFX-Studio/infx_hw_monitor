@@ -1,7 +1,8 @@
 //! 표시 항목을 가로형, 세로형, 카드형으로 배치합니다.
 //!
 //! 글자 폭은 밖에서 받아 오므로 이 모듈은 그리기 API에 의존하지 않습니다.
-//! 모든 간격은 줄 높이에 비례하므로 글자 크기를 바꾸면 전체가 같은 비율로 바뀝니다.
+//! 기본 간격은 줄 높이에 비례하므로 글자 크기를 바꾸면 내용이 같은 비율로 바뀝니다. 사용자가 창을 더 크게
+//! 정하면 남는 만큼을 여백으로 나눠 넣습니다.
 
 use serde::{Deserialize, Serialize};
 
@@ -96,15 +97,36 @@ impl Layout {
     }
 }
 
-pub fn layout(style: Style, metrics: &[Metric], measure: &Measure) -> Layout {
-    match style {
-        Style::Horizontal => horizontal(metrics, measure),
-        Style::Vertical => vertical(metrics, measure),
-        Style::Card => card(metrics, measure),
+/// 표시 항목을 스타일에 맞게 배치합니다.
+///
+/// `min_size`는 사용자가 정한 창 크기입니다. 내용에 필요한 크기보다 크면 남는 만큼을 여백으로
+/// 나눠 넣어 그 크기에 맞추고, 작으면 내용에 필요한 크기를 그대로 씁니다. 글자 크기는 바뀌지 않습니다.
+pub fn layout(style: Style, metrics: &[Metric], measure: &Measure, min_size: (f32, f32)) -> Layout {
+    let build = |extra: (f32, f32)| match style {
+        Style::Horizontal => horizontal(metrics, measure, extra),
+        Style::Vertical => vertical(metrics, measure, extra),
+        Style::Card => card(metrics, measure, extra),
+    };
+    let natural = build((0.0, 0.0));
+    let extra = (
+        (min_size.0 - natural.width).max(0.0),
+        (min_size.1 - natural.height).max(0.0),
+    );
+    if extra == (0.0, 0.0) {
+        return natural;
     }
+    let mut grown = build(extra);
+    // 좌표를 더해 구한 크기는 계산 오차로 정한 크기를 아주 조금 넘을 수 있고, 그러면 픽셀로
+    // 올림할 때 1픽셀이 늘어납니다. 늘린 방향은 정한 크기를 그대로 씁니다.
+    if extra.0 > 0.0 {
+        grown.width = min_size.0;
+    }
+    if extra.1 > 0.0 {
+        grown.height = min_size.1;
+    }
+    grown
 }
 
-/// 줄 높이에 비례하는 간격입니다.
 struct Spacing {
     line: f32,
     /// 창 가장자리 좌우 여백
@@ -172,60 +194,67 @@ fn place_line(
     x
 }
 
-fn horizontal(metrics: &[Metric], measure: &Measure) -> Layout {
+fn horizontal(metrics: &[Metric], measure: &Measure, extra: (f32, f32)) -> Layout {
     let s = Spacing::new(measure);
     let separator_width = (s.line * 0.06).max(1.0);
+    // 남는 너비는 항목마다 똑같이 나눠 양옆 여백으로, 남는 높이는 위아래 여백으로 넣습니다.
+    let spread = extra.0 / metrics.len().max(1) as f32;
+    let group_gap = s.group_gap + spread;
+    let top = s.pad_y + extra.1 / 2.0;
     let mut items = Vec::new();
-    let mut x = s.pad_x;
+    let mut x = s.pad_x + spread / 2.0;
 
     for (index, metric) in metrics.iter().enumerate() {
         if index > 0 {
-            x += s.group_gap / 2.0;
+            x += group_gap / 2.0;
             items.push(Item::Separator {
                 rect: Rect {
                     x: x - separator_width / 2.0,
-                    y: s.pad_y + s.line * 0.15,
+                    y: top + s.line * 0.15,
                     w: separator_width,
                     h: s.line * 0.7,
                 },
             });
-            x += s.group_gap / 2.0;
+            x += group_gap / 2.0;
         }
         let label_width = (measure.width)(&metric.label);
-        x = place_line(metric, x, s.pad_y, label_width, &s, measure, &mut items);
+        x = place_line(metric, x, top, label_width, &s, measure, &mut items);
     }
 
     Layout {
-        width: x + s.pad_x,
-        height: s.line + s.pad_y * 2.0,
+        width: x + spread / 2.0 + s.pad_x,
+        height: s.line + s.pad_y * 2.0 + extra.1,
         items,
     }
 }
 
-fn vertical(metrics: &[Metric], measure: &Measure) -> Layout {
+fn vertical(metrics: &[Metric], measure: &Measure, extra: (f32, f32)) -> Layout {
     let s = Spacing::new(measure);
     let label_width = metrics
         .iter()
         .map(|m| (measure.width)(&m.label))
         .fold(0.0, f32::max);
+    // 남는 높이는 줄마다 똑같이 나눠 위아래 여백으로, 남는 너비는 양옆 여백으로 넣습니다.
+    let spread = extra.1 / metrics.len().max(1) as f32;
+    let left = s.pad_x + extra.0 / 2.0;
     let mut items = Vec::new();
-    let mut right = s.pad_x;
-    let mut y = s.pad_y;
+    let mut right = left;
+    let mut y = s.pad_y + spread / 2.0;
 
     for metric in metrics {
-        let end = place_line(metric, s.pad_x, y, label_width, &s, measure, &mut items);
+        let end = place_line(metric, left, y, label_width, &s, measure, &mut items);
         right = right.max(end);
-        y += s.line;
+        y += s.line + spread;
     }
 
     Layout {
-        width: right + s.pad_x,
-        height: y + s.pad_y,
+        width: right + extra.0 / 2.0 + s.pad_x,
+        height: y - spread / 2.0 + s.pad_y,
         items,
     }
 }
 
-fn card(metrics: &[Metric], measure: &Measure) -> Layout {
+fn card(metrics: &[Metric], measure: &Measure, extra: (f32, f32)) -> Layout {
     let s = Spacing::new(measure);
     let outer = s.line * 0.25;
     let inner = s.line * 0.45;
@@ -242,7 +271,11 @@ fn card(metrics: &[Metric], measure: &Measure) -> Layout {
             .map(|v| s.line + v.bar.map_or(0.0, |_| bar_height + bar_margin * 2.0))
             .sum::<f32>()
     };
-    let card_height = metrics.iter().map(content_height).fold(0.0, f32::max) + inner * 2.0;
+    // 남는 너비는 카드마다 똑같이 나눠 넓히고, 남는 높이는 카드 안 위아래 여백으로 넣습니다.
+    let widen = extra.0 / metrics.len().max(1) as f32;
+    let card_height =
+        metrics.iter().map(content_height).fold(0.0, f32::max) + inner * 2.0 + extra.1;
+    let content_top = outer + inner + extra.1 / 2.0;
 
     let mut items = Vec::new();
     let mut x = outer;
@@ -266,7 +299,7 @@ fn card(metrics: &[Metric], measure: &Measure) -> Layout {
                 }
             })
             .fold(label_width, f32::max);
-        let card_width = (content_width + inner * 2.0).max(min_width);
+        let card_width = (content_width + inner * 2.0).max(min_width) + widen;
 
         items.push(Item::Panel {
             rect: Rect {
@@ -279,7 +312,7 @@ fn card(metrics: &[Metric], measure: &Measure) -> Layout {
         items.push(Item::Label {
             rect: Rect {
                 x: x + inner,
-                y: outer + inner,
+                y: content_top,
                 w: label_width,
                 h: s.line,
             },
@@ -287,7 +320,7 @@ fn card(metrics: &[Metric], measure: &Measure) -> Layout {
         });
 
         let content_right = x + card_width - inner;
-        let mut y = outer + inner;
+        let mut y = content_top;
         for value in &metric.values {
             let slot = slot_width(value, measure);
             items.push(value_item(
@@ -356,7 +389,7 @@ mod tests {
                 ],
             },
             Metric {
-                label: "MEM".into(),
+                label: "RAM".into(),
                 values: vec![value("79%", "100%", Some(0.79))],
             },
             Metric {
@@ -407,7 +440,7 @@ mod tests {
 
     #[test]
     fn 가로형은_모든_글자를_한_줄에_왼쪽부터_순서대로_놓는다() {
-        let layout = layout(Style::Horizontal, &metrics("23%"), &measure());
+        let layout = layout(Style::Horizontal, &metrics("23%"), &measure(), (0.0, 0.0));
         let texts = texts(&layout);
 
         let order: Vec<_> = texts.iter().map(|(text, _)| *text).collect();
@@ -417,7 +450,7 @@ mod tests {
                 "CPU",
                 "23%",
                 "4.72GHz",
-                "MEM",
+                "RAM",
                 "79%",
                 "GPU",
                 "12%",
@@ -437,7 +470,7 @@ mod tests {
 
     #[test]
     fn 가로형은_항목_사이에만_구분선을_넣는다() {
-        let layout = layout(Style::Horizontal, &metrics("23%"), &measure());
+        let layout = layout(Style::Horizontal, &metrics("23%"), &measure(), (0.0, 0.0));
         assert_eq!(count(&layout, |i| matches!(i, Item::Separator { .. })), 2);
         assert_eq!(count(&layout, |i| matches!(i, Item::Bar { .. })), 0);
         assert_eq!(count(&layout, |i| matches!(i, Item::Panel { .. })), 0);
@@ -445,13 +478,13 @@ mod tests {
 
     #[test]
     fn 가로형_높이는_한_줄과_상하_여백이다() {
-        let layout = layout(Style::Horizontal, &metrics("23%"), &measure());
+        let layout = layout(Style::Horizontal, &metrics("23%"), &measure(), (0.0, 0.0));
         assert_eq!(layout.height, 20.0 + 4.0 * 2.0);
     }
 
     #[test]
     fn 세로형은_항목을_한_줄에_하나씩_놓고_이름을_같은_위치에_맞춘다() {
-        let layout = layout(Style::Vertical, &metrics("23%"), &measure());
+        let layout = layout(Style::Vertical, &metrics("23%"), &measure(), (0.0, 0.0));
         let labels: Vec<Rect> = layout
             .items
             .iter()
@@ -471,19 +504,19 @@ mod tests {
 
     #[test]
     fn 세로형에서_값은_같은_줄의_이름_오른쪽에_놓인다() {
-        let layout = layout(Style::Vertical, &metrics("23%"), &measure());
+        let layout = layout(Style::Vertical, &metrics("23%"), &measure(), (0.0, 0.0));
         let texts = texts(&layout);
         let find = |text: &str| texts.iter().find(|(t, _)| *t == text).unwrap().1;
 
-        assert_eq!(find("79%").y, find("MEM").y);
-        assert!(find("79%").x >= find("MEM").right());
+        assert_eq!(find("79%").y, find("RAM").y);
+        assert!(find("79%").x >= find("RAM").right());
         assert_eq!(find("3.1/8.0GB").y, find("GPU").y);
         assert!(find("3.1/8.0GB").x >= find("12%").right());
     }
 
     #[test]
     fn 카드형은_항목마다_같은_높이의_카드를_겹치지_않게_놓는다() {
-        let layout = layout(Style::Card, &metrics("23%"), &measure());
+        let layout = layout(Style::Card, &metrics("23%"), &measure(), (0.0, 0.0));
         let panels: Vec<Rect> = layout
             .items
             .iter()
@@ -507,7 +540,7 @@ mod tests {
 
     #[test]
     fn 카드형은_막대가_있는_값마다_카드_안에_막대를_그린다() {
-        let layout = layout(Style::Card, &metrics("23%"), &measure());
+        let layout = layout(Style::Card, &metrics("23%"), &measure(), (0.0, 0.0));
         let mut panel = None;
         let mut bars = Vec::new();
         for item in &layout.items {
@@ -532,7 +565,7 @@ mod tests {
             label: "CPU".into(),
             values: vec![value("131%", "100%", Some(1.31))],
         }];
-        let layout = layout(Style::Card, &metrics, &measure());
+        let layout = layout(Style::Card, &metrics, &measure(), (0.0, 0.0));
         assert!(
             layout
                 .items
@@ -544,15 +577,15 @@ mod tests {
     #[test]
     fn 값의_자릿수가_바뀌어도_전체_크기가_바뀌지_않는다() {
         for style in [Style::Horizontal, Style::Vertical, Style::Card] {
-            let short = layout(style, &metrics("9%"), &measure());
-            let long = layout(style, &metrics("100%"), &measure());
+            let short = layout(style, &metrics("9%"), &measure(), (0.0, 0.0));
+            let long = layout(style, &metrics("100%"), &measure(), (0.0, 0.0));
             assert_eq!((short.width, short.height), (long.width, long.height));
         }
     }
 
     #[test]
     fn 값의_자리_폭은_예시_문자열_폭_이상이다() {
-        let layout = layout(Style::Horizontal, &metrics("9%"), &measure());
+        let layout = layout(Style::Horizontal, &metrics("9%"), &measure(), (0.0, 0.0));
         let texts = texts(&layout);
         let (_, slot) = texts.iter().find(|(text, _)| *text == "9%").unwrap();
         assert_eq!(slot.w, 40.0);
@@ -565,8 +598,8 @@ mod tests {
             width: &|text| text.chars().count() as f32 * 20.0,
         };
         for style in [Style::Horizontal, Style::Vertical, Style::Card] {
-            let base = layout(style, &metrics("23%"), &measure());
-            let scaled = layout(style, &metrics("23%"), &double);
+            let base = layout(style, &metrics("23%"), &measure(), (0.0, 0.0));
+            let scaled = layout(style, &metrics("23%"), &double, (0.0, 0.0));
             assert!((scaled.width - base.width * 2.0).abs() < 0.01);
             assert!((scaled.height - base.height * 2.0).abs() < 0.01);
         }
@@ -575,13 +608,13 @@ mod tests {
     #[test]
     fn 손잡이_영역은_카드형에서는_마지막_카드이고_그_밖에는_창_전체다() {
         for style in [Style::Horizontal, Style::Vertical] {
-            let layout = layout(style, &metrics("23%"), &measure());
+            let layout = layout(style, &metrics("23%"), &measure(), (0.0, 0.0));
             let frame = layout.frame();
             assert_eq!((frame.x, frame.y), (0.0, 0.0));
             assert_eq!((frame.w, frame.h), (layout.width, layout.height));
         }
 
-        let layout = layout(Style::Card, &metrics("23%"), &measure());
+        let layout = layout(Style::Card, &metrics("23%"), &measure(), (0.0, 0.0));
         let last_panel = layout
             .items
             .iter()
@@ -595,10 +628,117 @@ mod tests {
         assert!(layout.frame().right() < layout.width);
     }
 
+    fn rect_of(item: &Item) -> Rect {
+        match item {
+            Item::Label { rect, .. }
+            | Item::Value { rect, .. }
+            | Item::Bar { rect, .. }
+            | Item::Separator { rect }
+            | Item::Panel { rect } => *rect,
+        }
+    }
+
+    const STYLES: [Style; 3] = [Style::Horizontal, Style::Vertical, Style::Card];
+
+    #[test]
+    fn 정한_크기가_내용보다_크면_그_크기에_맞추고_내용은_안에_놓는다() {
+        for style in STYLES {
+            let natural = layout(style, &metrics("23%"), &measure(), (0.0, 0.0));
+            let target = (natural.width + 137.0, natural.height + 53.0);
+            let grown = layout(style, &metrics("23%"), &measure(), target);
+
+            assert_eq!((grown.width, grown.height), target, "{style:?}");
+            assert_eq!(grown.items.len(), natural.items.len());
+            for item in &grown.items {
+                let rect = rect_of(item);
+                assert!(rect.x >= 0.0 && rect.y >= 0.0, "{style:?} {item:?}");
+                assert!(rect.right() <= grown.width + 0.01, "{style:?} {item:?}");
+                assert!(rect.bottom() <= grown.height + 0.01, "{style:?} {item:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn 정한_크기가_내용보다_작으면_내용_크기를_그대로_쓴다() {
+        for style in STYLES {
+            let natural = layout(style, &metrics("23%"), &measure(), (0.0, 0.0));
+            assert_eq!(
+                layout(style, &metrics("23%"), &measure(), (1.0, 1.0)),
+                natural
+            );
+        }
+    }
+
+    #[test]
+    fn 한쪽_방향만_커도_그_방향만_늘린다() {
+        for style in STYLES {
+            let natural = layout(style, &metrics("23%"), &measure(), (0.0, 0.0));
+            let wide = layout(
+                style,
+                &metrics("23%"),
+                &measure(),
+                (natural.width + 80.0, 0.0),
+            );
+            assert!(
+                (wide.width - natural.width - 80.0).abs() < 0.01,
+                "{style:?}"
+            );
+            assert_eq!(wide.height, natural.height, "{style:?}");
+        }
+    }
+
+    #[test]
+    fn 여백을_늘려도_글자와_막대_높이는_바뀌지_않는다() {
+        for style in STYLES {
+            let natural = layout(style, &metrics("23%"), &measure(), (0.0, 0.0));
+            let grown = layout(
+                style,
+                &metrics("23%"),
+                &measure(),
+                (natural.width + 200.0, natural.height + 100.0),
+            );
+            for (before, after) in natural.items.iter().zip(&grown.items) {
+                if matches!(before, Item::Panel { .. }) {
+                    continue;
+                }
+                assert_eq!(rect_of(before).h, rect_of(after).h, "{style:?}");
+                if matches!(before, Item::Label { .. } | Item::Value { .. }) {
+                    assert_eq!(rect_of(before).w, rect_of(after).w, "{style:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 카드형은_남는_너비를_카드마다_똑같이_나눈다() {
+        let natural = layout(Style::Card, &metrics("23%"), &measure(), (0.0, 0.0));
+        let grown = layout(
+            Style::Card,
+            &metrics("23%"),
+            &measure(),
+            (natural.width + 90.0, 0.0),
+        );
+        let panels = |layout: &Layout| -> Vec<f32> {
+            layout
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Panel { rect } => Some(rect.w),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (before, after) = (panels(&natural), panels(&grown));
+        let each = 90.0 / before.len() as f32;
+        for (b, a) in before.iter().zip(&after) {
+            assert!((a - b - each).abs() < 0.01);
+        }
+    }
+
     #[test]
     fn 항목이_없어도_크기는_0보다_크다() {
         for style in [Style::Horizontal, Style::Vertical, Style::Card] {
-            let layout = layout(style, &[], &measure());
+            let layout = layout(style, &[], &measure(), (0.0, 0.0));
             assert!(layout.width > 0.0 && layout.height > 0.0);
             assert!(layout.items.is_empty());
         }

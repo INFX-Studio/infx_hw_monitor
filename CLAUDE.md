@@ -36,9 +36,9 @@ build-new-release.bat [--no-github]                # release 빌드, 인스톨�
 단일 스레드 Win32 메시지 루프 프로그램입니다. 진입점은 `src/infx_hw_monitor.rs`이고, 단일 인스턴스 뮤텍스 → 설정 읽기 → `tray::create` → `overlay::window::create` → 메시지 루프 순서로 시작합니다.
 
 - **상태 보관**: 오버레이(`OVERLAY`), 트레이(`TRAY`), 설정 창은 각각 thread_local `RefCell`에 있습니다. 오버레이는 `window::with(|overlay| ...)`로만 접근하며, 이미 borrow 중이면(창 프로시저 재진입) `None`을 돌려줍니다. Win32 호출은 호출 도중 다른 메시지를 다시 들여보낼 수 있으므로, borrow를 잡은 채 메시지 창을 띄우거나 다른 모듈의 borrow를 요구하는 호출을 하지 않습니다. 창 프로시저(`extern "system"`) 안의 panic은 abort입니다.
-- **설정 변경 흐름**: 모든 설정 변경은 `Overlay::update_settings(change)` 한 곳을 거칩니다. 여기서 클릭 통과·표시 상태 적용, 다시 그리기, 트레이 체크 표시 동기화(`tray::sync`), `settings.json` 저장을 모두 합니다. 트레이 메뉴, 설정 창, 드래그·크기 조절이 모두 이 함수를 씁니다. 설정 창은 값이 바뀐 컨트롤 하나만 반영합니다(전체를 덮어쓰면 오버레이에서 바꾼 글자 크기를 되돌립니다).
+- **설정 변경 흐름**: 모든 설정 변경은 `Overlay::update_settings(change)` 한 곳을 거칩니다. 여기서 클릭 통과·표시 상태 적용, 다시 그리기, 트레이 체크 표시 동기화(`tray::sync`), `settings.json` 저장을 모두 합니다. 트레이 메뉴, 설정 창, 드래그·크기 조절이 모두 이 함수를 씁니다. 설정 창은 값이 바뀐 컨트롤 하나만 반영합니다(전체를 덮어쓰면 다른 경로로 바뀐 값을 되돌립니다).
 - **수집** (`src/collector/`): `Collector::sample()`이 1초마다 `Snapshot`을 만듭니다. CPU 사용률·속도와 비NVIDIA GPU는 PDH 카운터, 메모리는 `GlobalMemoryStatusEx`, NVIDIA GPU는 NVML을 씁니다. GPU 백엔드는 시작할 때 자동으로 고릅니다. GPU 사용률을 읽지 못하면 `None`이고 화면에는 `--`로 표시합니다.
-- **표시 파이프라인** (`src/overlay/`): `metrics.rs`(Snapshot → 표시 항목, 임계치 단계) → `layout.rs`(가로형·세로형·카드형 배치 계산, 순수 함수) → `render.rs`(Direct2D 소프트웨어 렌더 타깃으로 DIB에 그림) → `window.rs`(`UpdateLayeredWindow`로 표시). VRAM을 쓰지 않기 위해 하드웨어 렌더 타깃을 쓰지 않습니다. 크기 조절은 창 크기가 아니라 글자 크기를 바꿉니다.
+- **표시 파이프라인** (`src/overlay/`): `metrics.rs`(Snapshot → 표시 항목, 임계치 단계) → `layout.rs`(가로형·세로형·카드형 배치 계산, 순수 함수) → `render.rs`(Direct2D 소프트웨어 렌더 타깃으로 DIB에 그림) → `window.rs`(`UpdateLayeredWindow`로 표시). VRAM을 쓰지 않기 위해 하드웨어 렌더 타깃을 쓰지 않습니다. 손잡이로 하는 크기 조절은 글자 크기가 아니라 창 크기(`Settings::size`, 배율 100% 기준)를 바꾸고, `layout()`이 내용보다 큰 만큼을 여백으로 나눠 넣습니다. 항목 이름 색은 `render.rs`의 `label_color`가 이름 앞부분(CPU/RAM/GPU)으로 정합니다.
 - **topmost 유지**: 작업표시줄과 경쟁하므로 foreground 변경 WinEvent hook, 지연 타이머, 1초 tick에서 topmost를 다시 적용합니다. 오버레이는 포커스를 가져가지 않습니다(`WS_EX_NOACTIVATE`).
 - **아이콘**: `src/icon.rs`는 std만 쓰는 그림 함수이며, 트레이 아이콘과 `build.rs`(exe 아이콘용 `.ico` 생성, `include!`)가 함께 씁니다. exe의 매니페스트(comctl32 v6, PerMonitorV2)와 버전 리소스도 `build.rs`가 넣습니다.
 - **업데이트** (`src/updater.rs`): `W:\inhouse\infx_hw_monitor`의 `install_infx_hw_monitor_v*.exe` 파일명에서 최고 버전을 고릅니다. 폴더 읽기는 별도 스레드에서 하고 결과는 채널과 `WM_UPDATE_CHECKED` 메시지로 받습니다. 새 버전은 알리기만 하고(트레이 아이콘 배지, 메뉴 항목, 오버레이 배지), 메뉴의 업데이트를 눌렀을 때만 인스톨러를 silent로 실행합니다.
@@ -54,6 +54,6 @@ build-new-release.bat [--no-github]                # release 빌드, 인스톨�
 ## 실행 확인 요령
 
 - 화면 캡처는 layered window가 잡히도록 `BitBlt`에 `CAPTUREBLT`를 씁니다.
-- 마우스 시뮬레이션 대신 창 메시지로 확인합니다. 창 클래스는 `InfxHwMonitorOverlay`, `InfxHwMonitorSettings`, `tray_icon_app`(트레이 메뉴의 `WM_COMMAND`를 받는 창)입니다.
+- 마우스 시뮬레이션 대신 창 메시지로 확인합니다. 창 클래스는 `InfxHwMonitorOverlay`, `InfxHwMonitorSettings`, `tray_icon_app`(트레이 메뉴의 `WM_COMMAND`를 받는 창)입니다. 다만 드래그·크기 조절은 실제 커서 위치를 읽으므로 메시지로 흉내 낼 수 없습니다. 사용자가 PC를 쓰는 중에는 커서를 옮기는 시험을 하지 않고, `settings.json`의 `size`·`position`을 써 넣고 실행해 확인합니다.
 - 설정 파일은 `%APPDATA%\infx\infx_hw_monitor\settings.json`, 설치 경로는 `%LOCALAPPDATA%\Programs\infx\infx_hw_monitor`입니다.
 - PowerShell `Start-Process -Wait`는 인스톨러가 띄운 앱까지 기다리므로 `-PassThru`와 `WaitForExit`을 씁니다.

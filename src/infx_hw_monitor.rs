@@ -125,7 +125,7 @@ fn dump(mode: GpuMode) -> Result<(), Box<dyn Error>> {
         sleep(SAMPLE_INTERVAL);
         let snapshot = collector.sample()?;
         let mut line = format!(
-            "CPU {:3.0}% {:.2}GHz | MEM {:3.0}%",
+            "CPU {:3.0}% {:.2}GHz | RAM {:3.0}%",
             snapshot.cpu_percent, snapshot.cpu_ghz, snapshot.mem_percent
         );
         for (index, gpu) in snapshot.gpus.iter().enumerate() {
