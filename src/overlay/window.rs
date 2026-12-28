@@ -22,13 +22,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
     IDC_SIZENWSE, IDYES, KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
-    PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    MESSAGEBOX_STYLE, MessageBoxW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA,
+    UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
@@ -125,7 +126,7 @@ fn ask(text: &str) -> bool {
             None,
             &HSTRING::from(text),
             &HSTRING::from(APP_NAME),
-            MB_YESNO | MB_ICONQUESTION,
+            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
         )
     };
     choice == IDYES
@@ -254,24 +255,22 @@ fn on_update_checked() {
     if tray::is_menu_open() {
         return;
     }
-    // 여러 번 확인한 결과가 쌓였으면 가장 마지막 결과를 씁니다. 그중 하나라도 사용자가 직접
-    // 누른 확인이면 결과를 창으로 알립니다.
     let checked: Vec<Checked> = UPDATE_CHANNEL.with(|(_, receiver)| receiver.try_iter().collect());
-    let manual = checked.iter().any(|checked| checked.manual);
-    let Some(Checked { result, .. }) = checked.into_iter().next_back() else {
+    let Some((latest, manual)) = pick_results(checked) else {
         return;
     };
-    let available = result.update.is_some();
-    if let Err(e) = tray::set_update(result.update.clone()) {
+    let available = latest.update.is_some();
+    if let Err(e) = tray::set_update(latest.update) {
         fail(e.as_ref());
         return;
     }
     with(|overlay| overlay.set_update_available(available));
 
-    if !manual {
+    let Some(result) = manual else {
         return;
-    }
+    };
     // 여기서부터는 메시지 창을 띄우므로 오버레이와 트레이를 빌리지 않은 상태여야 합니다.
+    // 결과가 늦게 와서 사용자가 다른 창을 쓰고 있어도 보이도록 맨 앞에 띄웁니다.
     match (
         &result.update,
         updater::no_update_message(&result, Version::current()),
@@ -282,13 +281,29 @@ fn on_update_checked() {
                 update.version,
                 Version::current()
             );
+            // 창이 떠 있는 동안 다른 확인 결과가 들어와도, 물어본 그 인스톨러를 실행합니다.
             if ask(&question) {
-                tray::start_update();
+                tray::launch_update(&update.path);
             }
         }
-        (None, Some(message)) => notify(&message, MB_ICONINFORMATION),
+        (None, Some(message)) => {
+            notify(&message, MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST)
+        }
         (None, None) => {}
     }
+}
+
+/// 쌓인 확인 결과에서 화면 표시에 쓸 결과와 창으로 알릴 결과를 고릅니다.
+/// 표시(배지·메뉴 항목)에는 가장 마지막 결과를 쓰고, 창으로는 사용자가 직접 누른 확인 중
+/// 가장 마지막 결과를 알립니다. 직접 누른 확인이 없으면 창으로 알리지 않습니다.
+fn pick_results(checked: Vec<Checked>) -> Option<(CheckResult, Option<CheckResult>)> {
+    let manual = checked
+        .iter()
+        .rev()
+        .find(|checked| checked.manual)
+        .map(|checked| checked.result.clone());
+    let latest = checked.into_iter().next_back()?.result;
+    Some((latest, manual))
 }
 
 /// 오버레이 상태에 접근합니다. 오버레이가 없거나 이미 사용 중이면 `None`을 돌려줍니다.
@@ -792,6 +807,57 @@ extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn checked(version: Option<u32>, reachable: bool, manual: bool) -> Checked {
+        Checked {
+            result: CheckResult {
+                update: version.map(|commits| updater::Update {
+                    version: Version { major: 0, commits },
+                    path: format!("install_infx_hw_monitor_v0.{commits}.exe").into(),
+                }),
+                reachable,
+            },
+            manual,
+        }
+    }
+
+    #[test]
+    fn 확인_결과가_없으면_아무것도_고르지_않는다() {
+        assert_eq!(pick_results(Vec::new()), None);
+    }
+
+    #[test]
+    fn 자동_확인만_있으면_마지막_결과를_표시하고_창으로_알리지_않는다() {
+        let (latest, manual) = pick_results(vec![
+            checked(Some(20), true, false),
+            checked(None, true, false),
+        ])
+        .unwrap();
+        assert_eq!(latest, checked(None, true, false).result);
+        assert_eq!(manual, None);
+    }
+
+    #[test]
+    fn 직접_누른_확인_뒤에_자동_확인이_쌓여도_직접_누른_결과를_창으로_알린다() {
+        let (latest, manual) = pick_results(vec![
+            checked(Some(20), true, true),
+            checked(None, false, false),
+        ])
+        .unwrap();
+        assert_eq!(latest, checked(None, false, false).result);
+        assert_eq!(manual, Some(checked(Some(20), true, true).result));
+    }
+
+    #[test]
+    fn 직접_누른_확인이_여러_번이면_마지막_것을_창으로_알린다() {
+        let (_, manual) = pick_results(vec![
+            checked(Some(20), true, true),
+            checked(Some(21), true, true),
+            checked(Some(21), true, false),
+        ])
+        .unwrap();
+        assert_eq!(manual, Some(checked(Some(21), true, true).result));
+    }
 
     #[test]
     fn 손잡이를_끈_만큼_창_크기가_바뀐다() {

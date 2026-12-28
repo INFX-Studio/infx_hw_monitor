@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::error::Error;
+use std::path::Path;
 
 use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -165,15 +166,21 @@ pub fn set_update(update: Option<Update>) -> Result<(), Box<dyn Error>> {
 }
 
 /// 새 버전 인스톨러를 실행합니다. 인스톨러가 이 프로그램을 끝내고 파일을 바꾼 뒤 다시 실행합니다.
-pub fn start_update() {
-    if UPDATE_STARTED.get() {
-        return;
-    }
+fn start_update() {
     let Some(path) = TRAY.with_borrow(|tray| Some(tray.as_ref()?.update.as_ref()?.path.clone()))
     else {
         return;
     };
-    match updater::launch(&path) {
+    launch_update(&path);
+}
+
+/// 지정한 인스톨러로 업데이트를 시작합니다. 이미 시작했으면 아무것도 하지 않습니다.
+/// 업데이트 확인 창에서는 사용자에게 물어본 바로 그 인스톨러를 넘깁니다.
+pub fn launch_update(path: &Path) {
+    if UPDATE_STARTED.get() {
+        return;
+    }
+    match updater::launch(path) {
         // 인스톨러가 두 번 실행되지 않도록 항목을 누를 수 없게 합니다.
         Ok(()) => {
             UPDATE_STARTED.set(true);
